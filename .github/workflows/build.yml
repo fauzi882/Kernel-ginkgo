@@ -97,18 +97,35 @@ jobs:
           echo "Mengintegrasikan varian KSU: $VARIANT"
           case "$VARIANT" in
             bakasu)
-              curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/refs/heads/main/kernel/setup.sh" | bash -s main
+              git clone --depth=1 https://github.com/Baka-SU/BakaSU.git KernelSU
               ;;
             suki)
-              curl -LSs "https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/refs/heads/main/kernel/setup.sh" | bash -s main
+              git clone --depth=1 https://github.com/ReSukiSU/ReSukiSU.git KernelSU
               ;;
             xxksu)
-              git clone --depth=1 https://github.com/Backslashxx/KernelSU.git drivers/kernelsu || true
+              git clone --depth=1 https://github.com/Backslashxx/KernelSU.git KernelSU
               ;;
             next)
-              curl -LSs "https://raw.githubusercontent.com/pershoot/KernelSU-Next/refs/heads/dev-susfs/kernel/setup.sh" | bash -s dev-susfs
+              git clone --depth=1 -b dev-susfs https://github.com/pershoot/KernelSU-Next.git KernelSU
               ;;
           esac
+
+          # Setup symlink & driver hooks
+          if [ -d "KernelSU/kernel" ]; then
+            rm -rf drivers/kernelsu
+            ln -sf ../KernelSU/kernel drivers/kernelsu
+          elif [ -d "KernelSU" ]; then
+            rm -rf drivers/kernelsu
+            ln -sf ../KernelSU drivers/kernelsu
+          fi
+
+          if ! grep -q "kernelsu" drivers/Makefile; then
+            printf "\nobj-\$(CONFIG_KSU) += kernelsu/\n" >> drivers/Makefile
+          fi
+
+          if ! grep -q "drivers/kernelsu/Kconfig" drivers/Kconfig; then
+            sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          fi
 
           # Integrasi SuSFS (susfs4ksu)
           echo "Mengintegrasikan SuSFS..."
@@ -118,7 +135,8 @@ jobs:
               git apply /tmp/susfs/kernel_patches/5.4/5.4_susfs.patch || echo "::warning::Patch susfs 5.4 gagal atau sudah diterapkan"
             fi
             if [ -d "/tmp/susfs/fs/susfs" ]; then
-              cp -rf /tmp/susfs/fs/susfs fs/ || true
+              rm -rf fs/susfs
+              cp -rf /tmp/susfs/fs/susfs fs/
             fi
           fi
 
@@ -204,7 +222,7 @@ jobs:
               *)   DPAT='' ;;
             esac
             if [ -n "$DPAT" ]; then
-              grep -E "^CONFIG_(${DPAT})=(y|m)$" ../ik/$C/nethunter_defconfig | sed -E '/^CONFIG_RTL8188EU=/ s/=m$/=y/; /^CONFIG_RTL8188EU=/! s/=y$/=m/' >> $C/nh-add.config || true
+              grep -E "^CONFIG_(${PAT})=(y|m)$" ../ik/$C/nethunter_defconfig | sed -E '/^CONFIG_RTL8188EU=/ s/=m$/=y/; /^CONFIG_RTL8188EU=/! s/=y$/=m/' >> $C/nh-add.config || true
             fi
             FRAGS="$FRAGS nh-add.config"
           fi
@@ -343,7 +361,7 @@ jobs:
 
           BLOCK=auto;
           IS_SLOT_DEVICE=0;
-          RAMDISK_CONFIG=auto;
+          RAMDISK_COMPRESSION=auto;
           PATCH_VBMETA_FLAG=auto;
 
           . tools/ak3-core.sh;
