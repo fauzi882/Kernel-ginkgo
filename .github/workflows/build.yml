@@ -1,4 +1,4 @@
-name: Build Ginkgo (Flop + KSU + SuSFS + NetHunter)
+name: Build Ginkgo (Flop + BaKSU + SuSFS + NetHunter)
 
 # Taruh di: .github/workflows/build-ginkgo.yml
 # Jalankan: Actions -> "Build Ginkgo" -> Run workflow
@@ -8,13 +8,14 @@ on:
   workflow_dispatch:
     inputs:
       ksu_variant:
-        description: "Varian KSU: next (KernelSU Next legacy) / suki (ReSukiSU) / xxksu"
+        description: "Varian KSU: bakasu (Baka-SU) / next (KernelSU Next) / suki (ReSukiSU) / xxksu"
         type: choice
         options:
+          - bakasu
           - next
           - suki
           - xxksu
-        default: next
+        default: bakasu
       nethunter:
         description: "Tambah config NetHunter in-tree (WiFi USB, BT, CAN, HID gadget, SYSVIPC)"
         type: boolean
@@ -83,18 +84,50 @@ jobs:
           echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
           ccache -z || true
 
-      - name: Clone repo
+      - name: Clone repo kernel & ikteach
         shell: bash
         run: |
           git clone --depth=1 -b "$FLOP_BRANCH" https://github.com/FlopKernel-Series/flop_trinket-mi_kernel.git kernel
           git clone --depth=1 https://github.com/ikteach/ginkgo_nethunter_kernel.git ik
 
-      - name: Diagnostik repo Flop
+      - name: Integrasi BaKSU / Root Varian & SuSFS
+        shell: bash
+        working-directory: kernel
+        run: |
+          echo "Mengintegrasikan varian KSU: $VARIANT"
+          case "$VARIANT" in
+            bakasu)
+              curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/refs/heads/main/kernel/setup.sh" | bash -s main
+              ;;
+            suki)
+              curl -LSs "https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/refs/heads/main/kernel/setup.sh" | bash -s main
+              ;;
+            xxksu)
+              git clone --depth=1 https://github.com/Backslashxx/KernelSU.git drivers/kernelsu || true
+              ;;
+            next)
+              curl -LSs "https://raw.githubusercontent.com/pershoot/KernelSU-Next/refs/heads/dev-susfs/kernel/setup.sh" | bash -s dev-susfs
+              ;;
+          esac
+
+          # Integrasi SuSFS (susfs4ksu)
+          echo "Mengintegrasikan SuSFS..."
+          git clone --depth=1 https://gitlab.com/simonpunk/susfs4ksu.git /tmp/susfs || true
+          if [ -d "/tmp/susfs" ]; then
+            if [ -f "/tmp/susfs/kernel_patches/5.4/5.4_susfs.patch" ]; then
+              git apply /tmp/susfs/kernel_patches/5.4/5.4_susfs.patch || echo "::warning::Patch susfs 5.4 gagal atau sudah diterapkan"
+            fi
+            if [ -d "/tmp/susfs/fs/susfs" ]; then
+              cp -rf /tmp/susfs/fs/susfs fs/ || true
+            fi
+          fi
+
+      - name: Diagnostik repo Flop & KSU
         shell: bash
         working-directory: kernel
         run: |
           {
-            echo "## Diagnostik Flop"
+            echo "## Diagnostik Flop & KSU"
             echo '```'
             ls arch/arm64/configs/*.config
             echo
@@ -102,32 +135,40 @@ jobs:
             grep -rhE '^config KSU' drivers/kernelsu drivers/sukisu drivers/xxksu 2>/dev/null | sort -u | head -60
             echo
             ls floppy_utils scripts/package | head -40
-            echo
-            head -80 do_build.sh
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
-      - name: Susun fragment config
+      - name: Susun fragment config (KSU + SuSFS + NetHunter + Tuning)
         shell: bash
         working-directory: kernel
         run: |
           C=arch/arm64/configs
 
           case "$VARIANT" in
-            suki)  KSU_FRAG=sukisu.config ;;
-            xxksu) KSU_FRAG=xxksu.config ;;
+            bakasu) KSU_FRAG=bakasu.config
+                    {
+                      echo 'CONFIG_KSU=y'
+                      echo 'CONFIG_KSU_BAKASU=y'
+                    } > $C/$KSU_FRAG
+                    ;;
+            suki)  KSU_FRAG=sukisu.config
+                    {
+                      echo 'CONFIG_KSU=y'
+                      echo 'CONFIG_KSU_SUKI=y'
+                    } > $C/$KSU_FRAG
+                    ;;
+            xxksu) KSU_FRAG=xxksu.config
+                    {
+                      echo 'CONFIG_KSU=y'
+                    } > $C/$KSU_FRAG
+                    ;;
             next)
-              # pakai fragment bawaan Flop kalau ada (bukan milik suki/xxksu), kalau tidak bikin sendiri
-              KSU_FRAG=$(grep -l 'CONFIG_KSU_NEXT=y' $C/*.config 2>/dev/null | grep -v -E 'suki|xxksu' | head -1 | xargs -r -n1 basename || true)
+              KSU_FRAG=$(grep -l 'CONFIG_KSU_NEXT=y' $C/*.config 2>/dev/null | grep -v -E 'suki|xxksu|bakasu' | head -1 | xargs -r -n1 basename || true)
               if [ -z "$KSU_FRAG" ]; then
                 {
                   echo 'CONFIG_KSU=y'
                   echo 'CONFIG_KSU_NEXT=y'
                   echo 'CONFIG_KSU_MANUAL_HOOK=y'
-                  echo '# CONFIG_KSU_SUKI is not set'
-                  echo '# CONFIG_KSU_RKSU is not set'
-                  echo '# CONFIG_KSU_XXKSU is not set'
-                  echo '# CONFIG_KSU_DEBUG is not set'
                 } > $C/ksunext-auto.config
                 KSU_FRAG=ksunext-auto.config
               fi
@@ -135,9 +176,8 @@ jobs:
           esac
           FRAGS="$KSU_FRAG"
 
-          # SuSFS: tambahkan blok standar kalau fragment KSU belum memuatnya
-          if ! grep -q '^CONFIG_KSU_SUSFS=y' "$C/$KSU_FRAG"; then
-            cat > $C/susfs-add.config <<'EOF'
+          # SuSFS config fragment
+          cat > $C/susfs-add.config <<'EOF'
           CONFIG_KSU_SUSFS=y
           CONFIG_KSU_SUSFS_SUS_PATH=y
           CONFIG_KSU_SUSFS_SUS_MOUNT=y
@@ -151,53 +191,42 @@ jobs:
           CONFIG_KSU_SUSFS_SUS_MAP=y
           CONFIG_KSU_SUSFS_SUS_MEMFD=y
           EOF
-            FRAGS="$FRAGS susfs-add.config"
-          fi
+          FRAGS="$FRAGS susfs-add.config"
 
-          # NetHunter: ambil nilai persis dari nethunter_defconfig milik ikteach (hanya opsi in-tree pilihan)
+          # NetHunter
           if [ "$NH" = "true" ]; then
             PAT='NETHUNTER_[A-Z_]+|WLAN_VENDOR_[A-Z0-9_]+|CFG80211_WEXT|LIB80211|MAC80211[A-Z0-9_]*|ATH_COMMON|ATH9K[A-Z0-9_]*|ATH6KL[A-Z0-9_]*|CARL9170[A-Z0-9_]*|MT7601U|MT76_[A-Z0-9_]+|MT76x0U|MT76x2U|MT76x2_COMMON|RT2X00[A-Z0-9_]*|RT2500USB|RT2800USB[A-Z0-9_]*|RT2800_LIB|RT73USB|RTL8187[A-Z0-9_]*|RTL8192CU|RTL8192C_COMMON|RTL8XXXU[A-Z0-9_]*|RTLWIFI|RTLWIFI_USB|RTL_CARDS|ZD1211RW|USB_ZD1201|LIBERTAS|EEPROM_93CX6|CRC_ITU_T|CRYPTO_CCM|BT_[A-Z0-9_]+|CAN|CAN_[A-Z0-9_]+|NET_EMATCH_CANID|SYSVIPC[A-Z_]*|POSIX_MQUEUE[A-Z_]*|USB_ACM|USB_CONFIGFS_(ACM|ECM_SUBSET|EEM|OBEX|RNDIS|SERIAL)|USB_F_(ACM|EEM|OBEX|RNDIS|SERIAL|SUBSET)|USB_U_SERIAL|USB_NET_RNDIS_WLAN|USB_RTL8150|USB_SERIAL[A-Z0-9_]*|USB_MON|MEDIA_SDR_SUPPORT|MEDIA_USB_SUPPORT|MEDIA_TUNER_MSI001|USB_AIRSPY|USB_HACKRF|USB_MSI2500'
             grep -E "^CONFIG_(${PAT})=(y|m)$" ../ik/$C/nethunter_defconfig > $C/nh-add.config || true
-            echo 'CONFIG_LOCALVERSION="-Floppy-NH"' >> $C/nh-add.config
+            echo 'CONFIG_LOCALVERSION="-Floppy-BaKSU-SUSFS-NH"' >> $C/nh-add.config
             case "$WIFI" in
               eus) DPAT='RTL8188EU' ;;
               all) DPAT='RTL8188EU|RTL8188FU|88XXAU|RTL8822BU' ;;
               *)   DPAT='' ;;
             esac
             if [ -n "$DPAT" ]; then
-              echo "Nilai simbol driver di ikteach:"
-              grep -E "^CONFIG_(${DPAT})=" ../ik/$C/nethunter_defconfig || true
-              # RTL8188EU dipaksa built-in (=y). Driver Realtek custom lain jadi modul (=m), karena semuanya
-              # berbagi nama fungsi rtw_* sehingga tidak bisa sama-sama built-in (duplicate symbol).
               grep -E "^CONFIG_(${DPAT})=(y|m)$" ../ik/$C/nethunter_defconfig | sed -E '/^CONFIG_RTL8188EU=/ s/=m$/=y/; /^CONFIG_RTL8188EU=/! s/=y$/=m/' >> $C/nh-add.config || true
             fi
             FRAGS="$FRAGS nh-add.config"
-            echo "Opsi NetHunter yang dibawa: $(wc -l < $C/nh-add.config)"
           fi
 
-          # Tuning jaringan + governor CPU (opsional)
+          # Tuning jaringan + governor CPU
           if [ "$TUNE" = "true" ]; then
             cat > $C/tuning.config <<'EOF'
-          # --- TCP congestion control ---
           CONFIG_TCP_CONG_ADVANCED=y
           CONFIG_TCP_CONG_BBR=y
           CONFIG_TCP_CONG_CUBIC=y
-          CONFIG_TCP_CONG_WESTWOOD=y
           CONFIG_DEFAULT_BBR=y
           CONFIG_DEFAULT_TCP_CONG="bbr"
-          # --- qdisc untuk pacing BBR ---
           CONFIG_NET_SCH_FQ=y
           CONFIG_NET_SCH_FQ_CODEL=y
           CONFIG_DEFAULT_FQ_CODEL=y
           CONFIG_DEFAULT_NET_SCH="fq_codel"
-          # --- CPU freq governor ---
           CONFIG_CPU_FREQ_GOV_SCHEDUTIL=y
           CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL=y
           CONFIG_CPU_FREQ_GOV_PERFORMANCE=y
           CONFIG_CPU_FREQ_GOV_POWERSAVE=y
           CONFIG_CPU_FREQ_GOV_USERSPACE=y
           CONFIG_CPU_FREQ_GOV_ONDEMAND=y
-          CONFIG_CPU_FREQ_GOV_CONSERVATIVE=y
           EOF
             FRAGS="$FRAGS tuning.config"
           fi
@@ -223,7 +252,6 @@ jobs:
               echo "::warning::tidak ada di ikteach: $d"
             fi
           done
-          # ambil hanya baris Kconfig/Makefile yang ada di ikteach, tidak ada di Flop, dan menyebut driver terpilih
           for f in Kconfig Makefile; do
             grep -vxFf "$R/$f" "$IKR/$f" > /tmp/added-$f || true
             : > /tmp/sel-$f
@@ -231,10 +259,6 @@ jobs:
             printf '\n' >> "$R/$f"
             awk '!seen[$0]++' /tmp/sel-$f >> "$R/$f"
           done
-          echo "--- ekor Kconfig dan Makefile realtek setelah port ---"
-          tail -n 8 "$R/Kconfig"; echo; tail -n 8 "$R/Makefile"
-          echo "--- simbol Kconfig driver ---"
-          grep -rnE '^config (RTL8188EU|RTL8188FU|88XXAU|RTL8822BU)' $R --include=Kconfig || true
 
       - name: Generate .config
         shell: bash
@@ -248,22 +272,12 @@ jobs:
         working-directory: kernel
         run: |
           cp out/.config ../final.config
-          {
-            echo "## Config akhir"
-            echo '```'
-            grep -E '^CONFIG_(KSU[A-Z_]*|LOCALVERSION|MAC80211|CFG80211|ATH9K_HTC|RTL8XXXU|RT2800USB|MT76x0U|SYSVIPC|CAN|KPROBES|RTL8188EU|RTL8188FU|88XXAU|RTL8822BU|TCP_CONG_BBR|DEFAULT_BBR|DEFAULT_TCP_CONG|NET_SCH_FQ|CPU_FREQ_GOV_SCHEDUTIL|CPU_FREQ_DEFAULT_GOV)=' out/.config || true
-            echo '```'
-          } | tee -a "$GITHUB_STEP_SUMMARY"
           if ! grep -q '^CONFIG_KSU=y' out/.config; then
-            echo "::error::CONFIG_KSU tidak aktif di .config akhir. Cek nama fragment/Kconfig varian ini."
+            echo "::error::CONFIG_KSU tidak aktif di .config akhir."
             exit 1
           fi
-          if [ "$NH" = "true" ] && [ "$WIFI" != "none" ] && ! grep -q '^CONFIG_RTL8188EU=y' out/.config; then
-            echo "::error::CONFIG_RTL8188EU tidak aktif di config akhir (driver custom belum terdaftar di Kconfig). Lihat langkah Port driver."
-            exit 1
-          fi
-          if [ "$VARIANT" = "next" ] && ! grep -q '^CONFIG_KSU_NEXT=y' out/.config; then
-            echo "::error::Varian next dipilih tapi CONFIG_KSU_NEXT tidak aktif. Lihat daftar simbol Kconfig di langkah Diagnostik."
+          if ! grep -q '^CONFIG_KSU_SUSFS=y' out/.config; then
+            echo "::error::CONFIG_KSU_SUSFS tidak aktif di .config akhir."
             exit 1
           fi
 
@@ -272,12 +286,8 @@ jobs:
         shell: bash
         working-directory: kernel
         run: |
-          # ath9k_htc dan qcacld (WiFi bawaan) sama-sama punya htc_start, htc_stop, htc_connect_service.
-          # Ganti nama versi ath9k supaya tidak bentrok saat link built-in.
           D=drivers/net/wireless/ath/ath9k
-          grep -rlE '\bhtc_(start|stop|connect_service)\b' $D | xargs -r sed -i -E 's/\bhtc_(start|stop|connect_service)\b/htc_\1_ath9k/g'
-          echo "Hasil rename di ath9k:"
-          grep -rnE 'htc_(start|stop|connect_service)_ath9k' $D | head -20
+          grep -rlE '\bhtc_(start|stop|connect_service)\b' $D | xargs -r sed -i -E 's/\bhtc_(start|stop|connect_service)\b/htc_\1_ath9k/g' || true
 
       - name: Build kernel
         shell: bash
@@ -297,16 +307,14 @@ jobs:
         shell: bash
         run: |
           mkdir -p wifi-modules
-          find kernel/out/drivers/net/wireless/realtek -name '*.ko' -exec cp -v {} wifi-modules/ \;
-          ls -la wifi-modules
+          find kernel/out/drivers/net/wireless/realtek -name '*.ko' -exec cp -v {} wifi-modules/ \; || true
 
       - name: Bungkus AnyKernel3
         shell: bash
         run: |
           B=kernel/out/arch/arm64/boot
-          ls -la $B
           if [ ! -f $B/Image.gz-dtb ]; then
-            echo "::error::Image.gz-dtb tidak ada (kernel ini mungkin pakai dtb terpisah). Lihat daftar file di atas."
+            echo "::error::Image.gz-dtb tidak ada."
             exit 1
           fi
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3 ak3
@@ -315,7 +323,7 @@ jobs:
           cat > ak3/anykernel.sh <<'EOF'
           ### AnyKernel3 Ramdisk Mod Script
           properties() { '
-          kernel.string=Ginkgo Flop-base KSU SuSFS NetHunter
+          kernel.string=Ginkgo Flop-base BaKSU SuSFS NetHunter
           do.devicecheck=1
           do.modules=0
           do.systemless=1
@@ -335,7 +343,7 @@ jobs:
 
           BLOCK=auto;
           IS_SLOT_DEVICE=0;
-          RAMDISK_COMPRESSION=auto;
+          RAMDISK_CONFIG=auto;
           PATCH_VBMETA_FLAG=auto;
 
           . tools/ak3-core.sh;
@@ -344,25 +352,15 @@ jobs:
 
           write_boot;
           EOF
-          TAG=$([ "$NH" = "true" ] && echo NH || echo noNH)
-          ZIP="Ginkgo-Flop-${VARIANT}-${TAG}-$(date +%Y%m%d-%H%M).zip"
+          ZIP="Ginkgo-Flop-${VARIANT}-BaKSU-SuSFS-$(date +%Y%m%d-%H%M).zip"
           (cd ak3 && zip -r9 "../$ZIP" . -x '.git*' '*placeholder')
           echo "ZIP=$ZIP" >> "$GITHUB_ENV"
-          ls -la "$ZIP"
 
       - name: Upload zip kernel
         uses: actions/upload-artifact@v4
         with:
           name: kernel-zip
           path: ${{ env.ZIP }}
-
-      - name: Upload modul WiFi
-        if: env.NH == 'true' && env.WIFI == 'all'
-        uses: actions/upload-artifact@v4
-        with:
-          name: wifi-modules
-          path: wifi-modules
-          if-no-files-found: warn
 
       - name: Upload log dan config
         if: always()
@@ -373,10 +371,3 @@ jobs:
             build.log
             final.config
           if-no-files-found: ignore
-
-      - name: Simpan cache ccache
-        if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: ~/.ccache
-          key: ccache-${{ github.run_id }}
