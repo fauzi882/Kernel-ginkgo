@@ -47,6 +47,7 @@ jobs:
       WIFI: ${{ inputs.wifi_drivers }}
       TUNE: ${{ inputs.tuning }}
       FLOP_BRANCH: ${{ inputs.flop_branch }}
+      BAKASU_REF: 6a9851e06ef5173af3f9b4c22231817bec5bb828
       MAKE_ARGS: "O=out ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip READELF=llvm-readelf CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- CLANG_TRIPLE=aarch64-linux-gnu-"
     steps:
       - name: Install dependensi
@@ -54,7 +55,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y bc bison flex libssl-dev libelf-dev cpio zip unzip lz4 xz-utils python3 \
-            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi ccache git curl wget lsb-release gnupg software-properties-common
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi ccache git curl wget lsb-release gnupg software-properties-common patch
 
       - name: Install clang 19
         shell: bash
@@ -94,10 +95,30 @@ jobs:
         shell: bash
         working-directory: kernel
         run: |
+          set -euo pipefail
           echo "Mengintegrasikan varian KSU: $VARIANT"
           case "$VARIANT" in
             bakasu)
               git clone --depth=1 https://github.com/Baka-SU/BakaSU.git KernelSU
+              git -C KernelSU fetch --depth=1 origin "$BAKASU_REF"
+              git -C KernelSU checkout --detach "$BAKASU_REF"
+
+              # BakaSU harus tetap menjadi repository Git karena Kbuild-nya
+              # memeriksa KernelSU/.git. Jangan menyalin isi kernel/ ke tree.
+              rm -rf drivers/kernelsu
+              ln -s ../KernelSU/kernel drivers/kernelsu
+
+              # Flop sudah memiliki registrasi varian KSU sendiri. Untuk
+              # BakaSU, gunakan Kconfig/Makefile milik BakaSU saja.
+              sed -i '/source "drivers\/su_variants.Kconfig"/d' drivers/Kconfig
+              sed -i \
+                -e '/obj-\$(CONFIG_KSU_NEXT).*kernelsu\/kernel/d' \
+                -e '/obj-\$(CONFIG_KSU_SUKI).*sukisu\/kernel/d' \
+                -e '/obj-\$(CONFIG_KSU_XXKSU).*xxksu\/kernel/d' \
+                drivers/Makefile
+              printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+              sed -i '/source "drivers\/kernelsu\/Kconfig"/d' drivers/Kconfig
+              sed -i '/^endmenu$/i\source "drivers/kernelsu/Kconfig"' drivers/Kconfig
               ;;
             suki)
               git clone --depth=1 https://github.com/ReSukiSU/ReSukiSU.git KernelSU
@@ -110,51 +131,219 @@ jobs:
               ;;
           esac
 
-          # Setup drivers/kernelsu structure for Flop kernel
-          rm -rf drivers/kernelsu
-          mkdir -p drivers/kernelsu
-          if [ -d "KernelSU/kernel" ]; then
-            cp -a KernelSU/kernel/* drivers/kernelsu/
-          elif [ -d "KernelSU" ]; then
-            cp -a KernelSU/* drivers/kernelsu/
-          fi
-          ln -sf . drivers/kernelsu/kernel
-
-          if ! grep -q "kernelsu" drivers/Makefile; then
-            printf "\nobj-\$(CONFIG_KSU) += kernelsu/\n" >> drivers/Makefile
-          fi
-
-          if ! grep -q "drivers/kernelsu/Kconfig" drivers/Kconfig; then
-            sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' drivers/Kconfig
-          fi
-
-          # Integrasi SuSFS (susfs4ksu) branch kernel-4.14 untuk Ginkgo
-          echo "Mengintegrasikan SuSFS (kernel-4.14)..."
-          git clone --depth=1 -b kernel-4.14 https://gitlab.com/simonpunk/susfs4ksu.git /tmp/susfs || true
-          if [ -d "/tmp/susfs" ]; then
-            if [ -d "/tmp/susfs/kernel_patches/fs/susfs" ]; then
-              rm -rf fs/susfs
-              cp -rf /tmp/susfs/kernel_patches/fs/susfs fs/
-            elif [ -d "/tmp/susfs/fs/susfs" ]; then
-              rm -rf fs/susfs
-              cp -rf /tmp/susfs/fs/susfs fs/
+          # The BakaSU branch above is integrated as a symlink. Keep the
+          # legacy copy-based path only for the other selectable variants.
+          if [ "$VARIANT" != "bakasu" ]; then
+            rm -rf drivers/kernelsu
+            mkdir -p drivers/kernelsu
+            if [ -d "KernelSU/kernel" ]; then
+              cp -a KernelSU/kernel/* drivers/kernelsu/
+            elif [ -d "KernelSU" ]; then
+              cp -a KernelSU/* drivers/kernelsu/
             fi
-            if [ -d "/tmp/susfs/kernel_patches/include/linux" ]; then
-              cp -rf /tmp/susfs/kernel_patches/include/linux/* include/linux/
+            ln -sf . drivers/kernelsu/kernel
+
+            if ! grep -q "kernelsu" drivers/Makefile; then
+              printf "\nobj-\$(CONFIG_KSU) += kernelsu/\n" >> drivers/Makefile
             fi
-            for p in /tmp/susfs/kernel_patches/*.patch; do
-              if [ -f "$p" ]; then
-                git apply "$p" || echo "::warning::Patch kernel susfs gagal atau sudah diterapkan"
-              fi
-            done
-            if [ -d "/tmp/susfs/kernel_patches/KernelSU" ]; then
-              for kp in /tmp/susfs/kernel_patches/KernelSU/*.patch; do
-                if [ -f "$kp" ]; then
-                  (cd drivers/kernelsu && git apply "$kp") || echo "::warning::Patch KSU susfs gagal"
-                fi
-              done
+
+            if ! grep -q "drivers/kernelsu/Kconfig" drivers/Kconfig; then
+              sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' drivers/Kconfig
             fi
           fi
+
+          # Branch Flop yang dipakai di workflow sudah membawa SUSFS
+          # kernel-side. Jangan menimpanya dengan patch kernel-4.14 lama:
+          # patch tersebut berbasis tree yang berbeda dan menghasilkan
+          # hunk/reject yang tidak kompatibel.
+          if [ ! -f fs/susfs.c ] || [ ! -f include/linux/susfs.h ]; then
+            echo "::error::Tree Flop tidak menyediakan SUSFS kernel-side (fs/susfs.c/include/linux/susfs.h)."
+            exit 1
+          fi
+          SUSFS_VERSION="$(sed -n 's/^#define SUSFS_VERSION "\(.*\)"/\1/p' include/linux/susfs.h | head -1)"
+          [ -n "$SUSFS_VERSION" ] || SUSFS_VERSION="unknown"
+          echo "SUSFS kernel-side: $SUSFS_VERSION"
+
+      - name: Adaptasi hook inline BaKSU untuk tree Flop
+        if: env.VARIANT == 'bakasu'
+        shell: bash
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          root = Path(".")
+
+          def replace(path, old, new, count=None):
+              file = root / path
+              text = file.read_text()
+              found = text.count(old)
+              expected = count if count is not None else found
+              if found != expected:
+                  raise SystemExit(f"{path}: expected {expected} matches, found {found}")
+              file.write_text(text.replace(old, new, found))
+
+          def replace_re(path, pattern, replacement):
+              file = root / path
+              text = file.read_text()
+              updated, found = re.subn(pattern, replacement, text, count=1, flags=re.S)
+              if found != 1:
+                  raise SystemExit(f"{path}: hook pattern not found")
+              file.write_text(updated)
+
+          # Flop's original hooks are guarded for KernelSU-Next's manual
+          # mode. BakaSU's SUSFS inline mode must own these call sites.
+          replace(
+              "fs/exec.c",
+              "#if defined(CONFIG_KSU_MANUAL_HOOK)",
+              "#if defined(CONFIG_KSU_SUSFS)",
+              2,
+          )
+          replace(
+              "fs/open.c",
+              "#ifdef CONFIG_KSU_MANUAL_HOOK",
+              "#ifdef CONFIG_KSU_SUSFS",
+              2,
+          )
+          replace(
+              "kernel/reboot.c",
+              "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+              "\tret = ksu_handle_sys_reboot",
+              "#if defined(CONFIG_KSU_MANUAL_HOOK) || defined(CONFIG_KSU_SUSFS)\n"
+              "\tret = ksu_handle_sys_reboot",
+              1,
+          )
+          replace(
+              "kernel/sys.c",
+              "#if defined(CONFIG_KSU_MANUAL_HOOK) && !defined(CONFIG_KSU_RKSU)",
+              "#if (defined(CONFIG_KSU_MANUAL_HOOK) || "
+              "defined(CONFIG_KSU_SUSFS)) && !defined(CONFIG_KSU_RKSU)",
+              2,
+          )
+
+          # Replace the old KSU-Next read hook with BakaSU's three-argument
+          # SUSFS hook and remove the incompatible boolean hook symbol.
+          replace_re(
+              "fs/read_write.c",
+              r"#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+              r"#if !defined\(CONFIG_KSU_SUKI\).*?#endif\n#endif\n\n"
+              r"SYSCALL_DEFINE3\(read",
+              "#ifdef CONFIG_KSU_SUSFS\n"
+              "extern int ksu_handle_sys_read(unsigned int fd, "
+              "char __user **buf_ptr,\n"
+              "\t\t\tsize_t *count_ptr);\n"
+              "#endif\n\n"
+              "SYSCALL_DEFINE3(read",
+          )
+          replace_re(
+              "fs/read_write.c",
+              r"#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+              r"#if !defined\(CONFIG_KSU_SUKI\).*?#endif\n#endif\n"
+              r"\tif \(f\.file\)",
+              "#ifdef CONFIG_KSU_SUSFS\n"
+              "\tksu_handle_sys_read(fd, &buf, &count);\n"
+              "#endif\n"
+              "\tif (f.file)",
+          )
+
+          # Use BakaSU's hook directly; the old KSU-Next bool/static-key
+          # symbols are incompatible with current SUSFS.
+          replace_re(
+              "drivers/input/input.c",
+              r"#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+              r"#if defined\(CONFIG_KSU_SUKI\).*?#endif\n"
+              r"extern int ksu_handle_input_handle_event"
+              r"\(unsigned int \*type, unsigned int \*code, int \*value\);\n"
+              r"#endif",
+              "#ifdef CONFIG_KSU_SUSFS\n"
+              "extern int ksu_handle_input_handle_event("
+              "unsigned int *type, unsigned int *code, int *value);\n"
+              "#endif",
+          )
+          replace_re(
+              "drivers/input/input.c",
+              r"#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+              r"#if defined\(CONFIG_KSU_SUKI\).*?#endif\n"
+              r"\t\tksu_handle_input_handle_event"
+              r"\(&type, &code, &value\);\n#endif",
+              "#ifdef CONFIG_KSU_SUSFS\n"
+              "\tksu_handle_input_handle_event(&type, &code, &value);\n"
+              "#endif",
+          )
+
+          stat = root / "fs/stat.c"
+          text = stat.read_text()
+          text = text.replace(
+              "#if defined(CONFIG_KSU_MANUAL_HOOK)\n"
+              "extern __attribute__((hot, always_inline)) int ksu_handle_stat",
+              "#if defined(CONFIG_KSU_MANUAL_HOOK) || defined(CONFIG_KSU_SUSFS)\n"
+              "extern __attribute__((hot, always_inline)) int ksu_handle_stat",
+              1,
+          )
+          text = text.replace(
+              "#if defined(CONFIG_KSU_MANUAL_HOOK)\n"
+              "\tksu_handle_stat(&dfd, &filename, &flag);",
+              "#if defined(CONFIG_KSU_MANUAL_HOOK) || defined(CONFIG_KSU_SUSFS)\n"
+              "\tksu_handle_stat(&dfd, &filename, &flag);",
+          )
+          if text.count("ksu_handle_vfs_fstat(int fd") != 0:
+              raise SystemExit("fs/stat.c: vfs_fstat hook already present")
+          text = text.replace(
+              "#include <asm/unistd.h>\n",
+              "#include <asm/unistd.h>\n\n"
+              "#ifdef CONFIG_KSU_SUSFS\n"
+              "extern void ksu_handle_vfs_fstat(int fd, loff_t *kstat_size_ptr);\n"
+              "#endif\n",
+              1,
+          )
+          native = (
+              "\tint error = vfs_fstat(fd, &stat);\n\n"
+              "\tif (!error)\n"
+              "\t\terror = cp_new_stat(&stat, statbuf);"
+          )
+          native_hooked = (
+              "\tint error = vfs_fstat(fd, &stat);\n\n"
+              "#ifdef CONFIG_KSU_SUSFS\n"
+              "\tif (!error)\n"
+              "\t\tksu_handle_vfs_fstat(fd, &stat.size);\n"
+              "#endif\n"
+              "\tif (!error)\n"
+              "\t\terror = cp_new_stat(&stat, statbuf);"
+          )
+          if text.count(native) != 1:
+              raise SystemExit("fs/stat.c: native fstat site not found")
+          text = text.replace(native, native_hooked, 1)
+          compat = (
+              "\tint error = vfs_fstat(fd, &stat);\n\n"
+              "\tif (!error)\n"
+              "\t\terror = cp_new_stat64(&stat, statbuf);"
+          )
+          compat_hooked = (
+              "\tint error = vfs_fstat(fd, &stat);\n\n"
+              "#ifdef CONFIG_KSU_SUSFS\n"
+              "\tif (!error)\n"
+              "\t\tksu_handle_vfs_fstat(fd, &stat.size);\n"
+              "#endif\n"
+              "\tif (!error)\n"
+              "\t\terror = cp_new_stat64(&stat, statbuf);"
+          )
+          if text.count(compat) != 1:
+              raise SystemExit("fs/stat.c: compat fstat site not found")
+          stat.write_text(text.replace(compat, compat_hooked, 1))
+
+          incompatible = (
+              "fs/read_write.c",
+              "drivers/input/input.c",
+              "fs/exec.c",
+              "fs/stat.c",
+          )
+          old_hooks = r"ksu_(vfs_read_hook|input_hook|execveat_hook|init_rc_hook)"
+          for path in incompatible:
+              if re.search(old_hooks, (root / path).read_text()):
+                  raise SystemExit(f"{path}: incompatible KSU-Next hook remains")
+          PY
 
       - name: Diagnostik repo Flop & KSU
         shell: bash
@@ -182,7 +371,6 @@ jobs:
             bakasu) KSU_FRAG=bakasu.config
                     {
                       echo 'CONFIG_KSU=y'
-                      echo 'CONFIG_KSU_BAKASU=y'
                     } > $C/$KSU_FRAG
                     ;;
             suki)  KSU_FRAG=sukisu.config
@@ -223,7 +411,6 @@ jobs:
           CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
           CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
           CONFIG_KSU_SUSFS_SUS_MAP=y
-          CONFIG_KSU_SUSFS_SUS_MEMFD=y
           EOF
           FRAGS="$FRAGS susfs-add.config"
 
