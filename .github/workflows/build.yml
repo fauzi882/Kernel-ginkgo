@@ -333,6 +333,54 @@ jobs:
               raise SystemExit("fs/stat.c: compat fstat site not found")
           stat.write_text(text.replace(compat, compat_hooked, 1))
 
+          # BakaSU v4.2 adds this command unconditionally, but the
+          # SUSFS v2.2.0 kernel in Flop has no matching command/API.
+          dispatch = root / "drivers/kernelsu/supercall/dispatch.c"
+          text = dispatch.read_text()
+          text, removed = re.subn(
+              r"(?ms)^    case CMD_SUSFS_SET_SUS_PATH_UID_FILTER: \{\n"
+              r".*?^    \}\n",
+              "",
+              text,
+              count=1,
+          )
+          if removed != 1:
+              raise SystemExit("dispatch.c: SUS_PATH_UID_FILTER case not found")
+          if "CMD_SUSFS_SET_SUS_PATH_UID_FILTER" in text:
+              raise SystemExit("dispatch.c: unsupported SUS_PATH_UID_FILTER identifier remains")
+          dispatch.write_text(text)
+
+          # These hooks were introduced after the SUSFS v2.2 API already
+          # embedded in Flop. Keep the compatible BakaSU code, but omit
+          # only the newer callbacks which would otherwise remain undefined.
+          for path, call in (
+              (
+                  "drivers/kernelsu/selinux/sepolicy.c",
+                  "        susfs_add_sus_avd_allowed_by_type"
+                  "(src->value, tgt->value, cls->value, node->datum.u.data);",
+              ),
+              (
+                  "drivers/kernelsu/selinux/sepolicy.c",
+                  "    susfs_add_sus_type(type_name, type->value);",
+              ),
+              (
+                  "drivers/kernelsu/manager/throne_tracker.c",
+                  "    susfs_parse_sus_path_app_strings();",
+              ),
+          ):
+              file = root / path
+              text = file.read_text()
+              if text.count(call) != 1:
+                  raise SystemExit(f"{path}: SUSFS compatibility callback not found")
+              text = text.replace(
+                  call,
+                  "#if 0 /* unavailable in Flop SUSFS v2.2.0 */\n"
+                  + call
+                  + "\n#endif",
+                  1,
+              )
+              file.write_text(text)
+
           incompatible = (
               "fs/read_write.c",
               "drivers/input/input.c",
