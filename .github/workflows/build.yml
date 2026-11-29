@@ -110,9 +110,16 @@ jobs:
               ;;
           esac
 
-          # Setup symlink to KernelSU root so drivers/kernelsu/kernel/Kconfig resolves correctly
+          # Robust setup: copy kernel source from KernelSU/kernel to drivers/kernelsu
+          # and symlink 'kernel' -> '.' to satisfy both drivers/kernelsu/Kconfig and drivers/kernelsu/kernel/Kconfig
           rm -rf drivers/kernelsu
-          ln -sf ../KernelSU drivers/kernelsu
+          mkdir -p drivers/kernelsu
+          if [ -d "KernelSU/kernel" ]; then
+            cp -a KernelSU/kernel/* drivers/kernelsu/
+          elif [ -d "KernelSU" ]; then
+            cp -a KernelSU/* drivers/kernelsu/
+          fi
+          ln -sf . drivers/kernelsu/kernel
 
           if ! grep -q "kernelsu" drivers/Makefile; then
             printf "\nobj-\$(CONFIG_KSU) += kernelsu/\n" >> drivers/Makefile
