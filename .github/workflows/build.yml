@@ -110,14 +110,9 @@ jobs:
               ;;
           esac
 
-          # Setup symlink & driver hooks
-          if [ -d "KernelSU/kernel" ]; then
-            rm -rf drivers/kernelsu
-            ln -sf ../KernelSU/kernel drivers/kernelsu
-          elif [ -d "KernelSU" ]; then
-            rm -rf drivers/kernelsu
-            ln -sf ../KernelSU drivers/kernelsu
-          fi
+          # Setup symlink to KernelSU root so drivers/kernelsu/kernel/Kconfig resolves correctly
+          rm -rf drivers/kernelsu
+          ln -sf ../KernelSU drivers/kernelsu
 
           if ! grep -q "kernelsu" drivers/Makefile; then
             printf "\nobj-\$(CONFIG_KSU) += kernelsu/\n" >> drivers/Makefile
