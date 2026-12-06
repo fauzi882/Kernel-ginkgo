@@ -609,11 +609,37 @@ jobs:
           }
 
           test -s out/vmlinux
+
+          # Dump the symbol table to a file first, then search that file.
+          # Never pipe llvm-nm into `grep -q`: grep exits on the first match,
+          # llvm-nm is killed by SIGPIPE (exit 141) and pipefail then fails
+          # this step even though the kernel is fine.
           NM="${CLANG_BIN}/llvm-nm"
-          "$NM" --defined-only out/vmlinux | grep -qw susfs_init
-          "$NM" --defined-only out/vmlinux | grep -qw ksu_handle_execveat
-          "$NM" --defined-only out/vmlinux | grep -qw ksu_handle_stat
-          "$NM" --defined-only out/vmlinux | grep -qw ksu_handle_setresuid
+          [ -x "$NM" ] || NM="$(command -v llvm-nm || command -v nm)"
+          SYMS="$RUNNER_TEMP/vmlinux.syms"
+          "$NM" --defined-only out/vmlinux > "$SYMS"
+
+          REPORT="$GITHUB_WORKSPACE/verify-report.txt"
+          {
+            echo "nm: $NM"
+            echo "defined symbols: $(wc -l < "$SYMS")"
+            for sym in \
+              susfs_init \
+              ksu_handle_execveat \
+              ksu_handle_stat \
+              ksu_handle_setresuid; do
+              if awk -v s="$sym" '$NF == s { found = 1 } END { exit !found }' "$SYMS"; then
+                echo "found: $sym"
+              else
+                echo "MISSING: $sym"
+              fi
+            done
+          } | tee "$REPORT"
+
+          if grep -q '^MISSING: ' "$REPORT"; then
+            echo "::error::BakaSU/SUSFS symbols are missing from vmlinux, see verify-report.txt"
+            exit 1
+          fi
 
           grep -q 'BakaSU: using SuSFS Inline hook' "$GITHUB_WORKSPACE/build.log"
           grep -q 'SUSFS_VERSION: v2.4.0' "$GITHUB_WORKSPACE/build.log"
@@ -713,6 +739,7 @@ jobs:
           name: build-logs-${{ github.run_number }}
           path: |
             build.log
+            verify-report.txt
             artifacts/*
             kernel/**/*.rej
           if-no-files-found: warn
