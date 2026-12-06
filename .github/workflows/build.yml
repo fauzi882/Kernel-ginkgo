@@ -274,6 +274,48 @@ jobs:
               print('cpu_prefer guard already matches')
           PY
 
+          # Preserve RT1711 fault-clear errors instead of discarding the
+          # result (Clang rejects the vendor's unused assignment under -Werror).
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path('drivers/misc/mediatek/typec/tcpc/tcpc_rt1711h.c')
+          source = path.read_text()
+          old = (
+            "int rt1711_fault_status_clear(struct tcpc_device *tcpc, uint8_t status)\n"
+            "{\n"
+            "\tint ret;\n"
+            "\n"
+            "\tif (status & TCPC_V10_REG_FAULT_STATUS_VCONN_OV)\n"
+            "\t\tret = rt1711_fault_status_vconn_ov(tcpc);\n"
+            "\n"
+            "\trt1711_i2c_write8(tcpc, TCPC_V10_REG_FAULT_STATUS, status);\n"
+            "\treturn 0;\n"
+            "}\n"
+          )
+          new = (
+            "int rt1711_fault_status_clear(struct tcpc_device *tcpc, uint8_t status)\n"
+            "{\n"
+            "\tint ret;\n"
+            "\n"
+            "\tif (status & TCPC_V10_REG_FAULT_STATUS_VCONN_OV) {\n"
+            "\t\tret = rt1711_fault_status_vconn_ov(tcpc);\n"
+            "\t\tif (ret < 0)\n"
+            "\t\t\treturn ret;\n"
+            "\t}\n"
+            "\n"
+            "\treturn rt1711_i2c_write8(tcpc, TCPC_V10_REG_FAULT_STATUS, status);\n"
+            "}\n"
+          )
+          if old in source:
+              path.write_text(source.replace(old, new, 1))
+              print('Patched RT1711 fault-status error handling')
+          elif new in source:
+              print('RT1711 fault-status handling already patched')
+          else:
+              raise SystemExit('Could not locate rt1711_fault_status_clear() to patch')
+          PY
+
           # Fail early if a hook required by BakaSU's inline_hook_check.mk is missing.
           for pair in \
             "ksu_handle_execveat fs/exec.c" \
