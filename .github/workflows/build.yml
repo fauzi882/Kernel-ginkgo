@@ -372,6 +372,30 @@ jobs:
           fi
 
           make -j"$(nproc)" "${MAKE_ARGS[@]}" "$DEFCONFIG"
+
+          # Some vendor defconfigs reference LCM drivers that are absent from
+          # this source tree. Keep the available panels and drop missing ones
+          # before Kbuild tries to descend into a nonexistent directory.
+          LCM_LIST="$(sed -n 's/^CONFIG_CUSTOM_KERNEL_LCM="\([^"]*\)"/\1/p' out/.config)"
+          if [ -n "$LCM_LIST" ]; then
+            read -r -a LCM_PANELS <<< "$LCM_LIST"
+            VALID_LCMS=()
+            for lcm in "${LCM_PANELS[@]}"; do
+              if [ -f "drivers/misc/mediatek/lcm/$lcm/Makefile" ]; then
+                VALID_LCMS+=("$lcm")
+              else
+                echo "::warning::Skipping missing LCM driver: $lcm"
+              fi
+            done
+            if [ "${#VALID_LCMS[@]}" -eq 0 ]; then
+              echo "::error::No configured LCM drivers have a Makefile"
+              exit 1
+            fi
+            printf 'CONFIG_CUSTOM_KERNEL_LCM="%s"\n' "${VALID_LCMS[*]}" \
+              >> "$RUNNER_TEMP/bakasu-susfs.fragment"
+            echo "Available LCM drivers: ${VALID_LCMS[*]}"
+          fi
+
           scripts/kconfig/merge_config.sh -m -O out out/.config "$RUNNER_TEMP/bakasu-susfs.fragment"
           make -j"$(nproc)" "${MAKE_ARGS[@]}" olddefconfig
 
