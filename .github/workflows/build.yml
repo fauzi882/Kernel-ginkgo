@@ -333,7 +333,22 @@ jobs:
           CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
           CONFIG_KSU_SUSFS_SUS_MAP=y
           CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y
-          
+
+          # TCP congestion control variants (built-in, selectable at runtime)
+          CONFIG_TCP_CONG_CUBIC=y
+          CONFIG_TCP_CONG_WESTWOOD=y
+          CONFIG_TCP_CONG_BBR=y
+          CONFIG_NET_SCH_FQ=y
+          CONFIG_NET_SCH_FQ_CODEL=y
+          CONFIG_DEFAULT_BIC=y
+          CONFIG_DEFAULT_TCP_CONG="bic"
+
+          # This source only ships the TEEI 300 driver. The stock
+          # defconfig says 400, which points at a directory that does not
+          # exist and breaks mtk_idle_select.c.
+          CONFIG_MICROTRUST_TEE_SUPPORT=y
+          CONFIG_MICROTRUST_TEE_VERSION="300"
+
           CONFIG_LOCALVERSION="-perf"
           # CONFIG_LOCALVERSION_AUTO is not set
           EOF
@@ -374,12 +389,26 @@ jobs:
             CONFIG_KSU_SUSFS_SUS_MAP \
             CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER \
             CONFIG_KALLSYMS_ALL \
-            CONFIG_THREAD_INFO_IN_TASK; do
+            CONFIG_THREAD_INFO_IN_TASK \
+            CONFIG_TCP_CONG_CUBIC \
+            CONFIG_TCP_CONG_WESTWOOD \
+            CONFIG_TCP_CONG_BBR \
+            CONFIG_NET_SCH_FQ \
+            CONFIG_NET_SCH_FQ_CODEL; do
             grep -q "^$opt=y" out/.config || {
               echo "::error::Required config $opt was not enabled"
               exit 1
             }
           done
+
+          grep -q '^CONFIG_MICROTRUST_TEE_VERSION="300"' out/.config || {
+            echo "::error::CONFIG_MICROTRUST_TEE_VERSION must be 300 (only teei/300 exists)"
+            exit 1
+          }
+          grep -q '^CONFIG_DEFAULT_TCP_CONG="bic"' out/.config || {
+            echo "::error::CONFIG_DEFAULT_TCP_CONG was not applied"
+            exit 1
+          }
 
           grep -q '^# CONFIG_KSU_MANUAL_HOOK is not set' out/.config || {
             echo "::error::CONFIG_KSU_MANUAL_HOOK must be disabled (inline hook mode)"
@@ -427,7 +456,19 @@ jobs:
             -I$PWD/drivers/misc/mediatek/include/mt-plat \
             -I$PWD/drivers/misc/mediatek/mtprof \
             -I$PWD/drivers/misc/mediatek/sched \
-            -I$PWD/drivers/misc/mediatek/base/power/mcdi/include"
+            -I$PWD/drivers/misc/mediatek/base/power/mcdi/include \
+            -I$PWD/drivers/misc/mediatek/teei/300 \
+            -I$PWD/drivers/misc/mediatek/teei/300/common/include \
+            -I$PWD/drivers/misc/mediatek/teei/300/public \
+            -I$PWD/drivers/misc/mediatek/teei/300/tz_driver \
+            -I$PWD/drivers/misc/mediatek/teei/300/tz_driver/include \
+            -I$PWD/drivers/misc/mediatek/teei/300/tz_dcih \
+            -I$PWD/drivers/misc/mediatek/teei/300/tee \
+            -I$PWD/drivers/misc/mediatek/teei/300/tee/soter \
+            -I$PWD/drivers/misc/mediatek/teei/300/teei_fp \
+            -I$PWD/drivers/misc/mediatek/teei/300/tz_vfs \
+            -I$PWD/drivers/misc/mediatek/teei/300/ut_keymaster \
+            -I$PWD/drivers/misc/mediatek/tee_sanity"
           KCFLAGS="$VENDOR_INCLUDES \
             -Wno-error=implicit-function-declaration \
             -Wno-error=implicit-int \
