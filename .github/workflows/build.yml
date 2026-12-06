@@ -1,640 +1,593 @@
-name: Build Ginkgo (Flop + BaKSU + SuSFS + NetHunter)
+# Build a kernel for Xiaomi Redmi 10 (selene / MT6768) with BakaSU + SUSFS.
+#
+# Source: https://github.com/Ronald826/xiaomi_kernel_selene
+# Root:   https://github.com/Baka-SU/BakaSU
+# SUSFS:  https://github.com/JackA1ltman/NonGKI_Kernel_Build_2nd (SUSFS v2.4.0, 4.14 backport)
+#
+# The workflow is self-contained: it downloads the kernel, BakaSU and the SUSFS
+# patches, applies the 4.14 SUSFS hooks, builds Image.gz-dtb and packs an
+# AnyKernel3 zip for selene's A/B boot partitions.
+#
+# Run it from Actions -> "Build Kernel (BakaSU + SUSFS)" -> Run workflow.
+# Leave the inputs empty to use the pinned versions below.
 
-# Taruh di: .github/workflows/build-ginkgo.yml
-# Jalankan: Actions -> "Build Ginkgo" -> Run workflow
-# Hasil: artifact berisi zip AnyKernel3 + build.log + final.config
+name: Build Kernel (BakaSU + SUSFS)
 
 on:
   workflow_dispatch:
     inputs:
-      ksu_variant:
-        description: "Varian KSU: bakasu (Baka-SU) / next (KernelSU Next) / suki (ReSukiSU) / xxksu"
-        type: choice
-        options:
-          - bakasu
-          - next
-          - suki
-          - xxksu
-        default: bakasu
-      nethunter:
-        description: "Tambah config NetHunter in-tree (WiFi USB, BT, CAN, HID gadget, SYSVIPC)"
-        type: boolean
-        default: true
-      wifi_drivers:
-        description: "Driver WiFi USB custom dari ikteach: eus (RTL8188EUS, TL-WN722N v2/v3, built-in) / all (eus built-in + 8188fu, 8812au, 88x2bu sebagai modul .ko) / none"
-        type: choice
-        options:
-          - eus
-          - all
-          - none
-        default: eus
-      tuning:
-        description: "Tambah tuning: TCP BBR (+fq) jadi default & governor CPU lengkap (schedutil default)"
-        type: boolean
-        default: true
-      flop_branch:
-        description: "Branch repo Flop"
+      kernel_repo:
+        description: "Kernel source URL (empty = Ronald826/xiaomi_kernel_selene)"
+        required: false
+        default: ""
         type: string
-        default: floppy-unity
+      kernel_branch:
+        description: "Kernel branch (empty = 4.14-baxter_EXPERIMENTAL)"
+        required: false
+        default: ""
+        type: string
+      defconfig:
+        description: "Defconfig (empty = selene_defconfig)"
+        required: false
+        default: ""
+        type: string
+      bakasu_ref:
+        description: "BakaSU branch/tag/commit (empty = pinned main commit)"
+        required: false
+        default: ""
+        type: string
+      susfs_ref:
+        description: "SUSFS non-GKI commit (empty = pinned v2.4.0)"
+        required: false
+        default: ""
+        type: string
+      clang_url:
+        description: "Clang tarball URL (empty = ZyC Clang 19)"
+        required: false
+        default: ""
+        type: string
+      create_release:
+        description: "Create a GitHub Release after a successful build"
+        required: false
+        default: false
+        type: boolean
+      release_tag:
+        description: "Release tag (empty = auto-generated)"
+        required: false
+        default: ""
+        type: string
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: kernel-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  KERNEL_REPO: ${{ github.event.inputs.kernel_repo || 'https://github.com/Ronald826/xiaomi_kernel_selene.git' }}
+  KERNEL_BRANCH: ${{ github.event.inputs.kernel_branch || '4.14-baxter_EXPERIMENTAL' }}
+  DEFCONFIG: ${{ github.event.inputs.defconfig || 'selene_defconfig' }}
+  BAKASU_REPO: https://github.com/Baka-SU/BakaSU.git
+  # Pinned BakaSU main commit validated against SUSFS v2.4.0.
+  BAKASU_REF: ${{ github.event.inputs.bakasu_ref || '8b98ae9133db451b18069e162fd888742f7d2dd3' }}
+  SUSFS_REPO: https://github.com/JackA1ltman/NonGKI_Kernel_Build_2nd.git
+  # SUSFS v2.4.0 + 4.14 patch + BakaSU inline hooks.
+  SUSFS_REF: ${{ github.event.inputs.susfs_ref || 'e2778a3083ec63658e7cd3927f5362786bb8d339' }}
+  CLANG_URL: ${{ github.event.inputs.clang_url || 'https://github.com/ZyCromerZ/Clang/releases/download/19.0.0git-20240217-release/Clang-19.0.0git-20240217.tar.gz' }}
 
 jobs:
   build:
+    name: Build selene kernel
     runs-on: ubuntu-22.04
-    timeout-minutes: 150
-    env:
-      VARIANT: ${{ inputs.ksu_variant }}
-      NH: ${{ inputs.nethunter }}
-      WIFI: ${{ inputs.wifi_drivers }}
-      TUNE: ${{ inputs.tuning }}
-      FLOP_BRANCH: ${{ inputs.flop_branch }}
-      BAKASU_REF: 6a9851e06ef5173af3f9b4c22231817bec5bb828
-      MAKE_ARGS: "O=out ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip READELF=llvm-readelf CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- CLANG_TRIPLE=aarch64-linux-gnu-"
+    timeout-minutes: 180
+
     steps:
-      - name: Install dependensi
-        shell: bash
+      - name: Checkout workflow repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space
         run: |
+          set -euo pipefail
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost || true
+          sudo apt-get clean
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y bc bison flex libssl-dev libelf-dev cpio zip unzip lz4 xz-utils python3 \
-            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi ccache git curl wget lsb-release gnupg software-properties-common patch
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache cpio curl \
+            device-tree-compiler flex git libelf-dev libssl-dev \
+            libncurses-dev lz4 patch python3 rsync unzip xz-utils zip zlib1g-dev \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi
 
-      - name: Install clang 19
-        shell: bash
+      - name: Download and prepare Clang
+        id: toolchain
         run: |
-          wget -q https://apt.llvm.org/llvm.sh
-          chmod +x llvm.sh
-          sudo ./llvm.sh 19
-          sudo apt-get install -y llvm-19 lld-19
-          /usr/lib/llvm-19/bin/clang --version | head -1
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/toolchain"
+          curl -fL --retry 5 --retry-delay 5 \
+            -o "$RUNNER_TEMP/clang-archive" "$CLANG_URL"
 
-      - name: Restore cache ccache
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/.ccache
-          key: ccache-${{ github.run_id }}
-          restore-keys: |
-            ccache-
+          case "$CLANG_URL" in
+            *.tar.xz|*.txz) tar -xJf "$RUNNER_TEMP/clang-archive" -C "$RUNNER_TEMP/toolchain" ;;
+            *.zip)          unzip -q "$RUNNER_TEMP/clang-archive" -d "$RUNNER_TEMP/toolchain" ;;
+            *)              tar -xzf "$RUNNER_TEMP/clang-archive" -C "$RUNNER_TEMP/toolchain" ;;
+          esac
 
-      - name: Siapkan ccache
-        shell: bash
+          CLANG_BIN="$(dirname "$(find "$RUNNER_TEMP/toolchain" \( -type f -o -type l \) -path '*/bin/clang' | head -n1)")"
+          test -x "$CLANG_BIN/clang"
+          CLANG_ROOT="$(dirname "$CLANG_BIN")"
+
+          echo "CLANG_BIN=$CLANG_BIN" >> "$GITHUB_ENV"
+          echo "$CLANG_BIN" >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=$CLANG_ROOT/lib64:$CLANG_ROOT/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+
+          "$CLANG_BIN/clang" --version | head -n2
+          "$CLANG_BIN/ld.lld" --version | head -n1
+
+          # Some Clang builds do not support the kernel's Polly flag set.
+          if printf 'int main(void){return 0;}\n' | \
+             "$CLANG_BIN/clang" -x c -c - -o "$RUNNER_TEMP/polly.o" \
+               -mllvm -polly -mllvm -polly-vectorizer=polly >/dev/null 2>&1; then
+            echo "POLLY_OK=1" >> "$GITHUB_ENV"
+          else
+            echo "POLLY_OK=0" >> "$GITHUB_ENV"
+            echo "::warning::This Clang does not accept the kernel Polly flags; they will be disabled."
+          fi
+
+      - name: Clone kernel source
         run: |
-          mkdir -p /tmp/cc
-          ln -sf "$(which ccache)" /tmp/cc/clang
-          echo "CCACHE_DIR=$HOME/.ccache" >> "$GITHUB_ENV"
-          echo "CCACHE_MAXSIZE=3G" >> "$GITHUB_ENV"
-          echo "CCACHE_COMPILERCHECK=content" >> "$GITHUB_ENV"
-          echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
-          ccache -z || true
+          set -euo pipefail
+          git clone --depth 1 --single-branch \
+            -b "$KERNEL_BRANCH" "$KERNEL_REPO" kernel
+          cd kernel
+          git log -1 --format='Kernel commit: %H%nSubject: %s'
 
-      - name: Clone repo kernel & ikteach
-        shell: bash
-        run: |
-          git clone --depth=1 -b "$FLOP_BRANCH" https://github.com/FlopKernel-Series/flop_trinket-mi_kernel.git kernel
-          git clone --depth=1 https://github.com/ikteach/ginkgo_nethunter_kernel.git ik
-
-      - name: Integrasi BaKSU / Root Varian & SuSFS
-        shell: bash
+      - name: Integrate BakaSU
         working-directory: kernel
         run: |
           set -euo pipefail
-          echo "Mengintegrasikan varian KSU: $VARIANT"
-          case "$VARIANT" in
-            bakasu)
-              git clone --depth=1 https://github.com/Baka-SU/BakaSU.git KernelSU
-              git -C KernelSU fetch --depth=1 origin "$BAKASU_REF"
-              git -C KernelSU checkout --detach "$BAKASU_REF"
+          rm -rf KernelSU
+          git clone "$BAKASU_REPO" KernelSU
+          git -C KernelSU checkout "$BAKASU_REF"
 
-              # BakaSU harus tetap menjadi repository Git karena Kbuild-nya
-              # memeriksa KernelSU/.git. Jangan menyalin isi kernel/ ke tree.
-              rm -rf drivers/kernelsu
-              ln -s ../KernelSU/kernel drivers/kernelsu
+          # This is what BakaSU's kernel/setup.sh does, without git pull/network steps.
+          rm -rf drivers/kernelsu
+          ln -sfn ../KernelSU/kernel drivers/kernelsu
+          grep -q 'obj-$(CONFIG_KSU) += kernelsu/' drivers/Makefile \
+            || echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
+          grep -q 'source "drivers/kernelsu/Kconfig"' drivers/Kconfig \
+            || sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
 
-              # Flop sudah memiliki registrasi varian KSU sendiri. Untuk
-              # BakaSU, gunakan Kconfig/Makefile milik BakaSU saja.
-              sed -i '/source "drivers\/su_variants.Kconfig"/d' drivers/Kconfig
-              sed -i \
-                -e '/obj-\$(CONFIG_KSU_NEXT).*kernelsu\/kernel/d' \
-                -e '/obj-\$(CONFIG_KSU_SUKI).*sukisu\/kernel/d' \
-                -e '/obj-\$(CONFIG_KSU_XXKSU).*xxksu\/kernel/d' \
-                drivers/Makefile
-              printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
-              sed -i '/source "drivers\/kernelsu\/Kconfig"/d' drivers/Kconfig
-              sed -i '/^endmenu$/i\source "drivers/kernelsu/Kconfig"' drivers/Kconfig
-              ;;
-            suki)
-              git clone --depth=1 https://github.com/ReSukiSU/ReSukiSU.git KernelSU
-              ;;
-            xxksu)
-              git clone --depth=1 https://github.com/Backslashxx/KernelSU.git KernelSU
-              ;;
-            next)
-              git clone --depth=1 -b dev-susfs https://github.com/pershoot/KernelSU-Next.git KernelSU
-              ;;
-          esac
+          test -e KernelSU/.git
+          test -e drivers/kernelsu/Kconfig
+          echo "BakaSU: $(git -C KernelSU rev-parse --short=12 HEAD)"
 
-          # The BakaSU branch above is integrated as a symlink. Keep the
-          # legacy copy-based path only for the other selectable variants.
-          if [ "$VARIANT" != "bakasu" ]; then
-            rm -rf drivers/kernelsu
-            mkdir -p drivers/kernelsu
-            if [ -d "KernelSU/kernel" ]; then
-              cp -a KernelSU/kernel/* drivers/kernelsu/
-            elif [ -d "KernelSU" ]; then
-              cp -a KernelSU/* drivers/kernelsu/
-            fi
-            ln -sf . drivers/kernelsu/kernel
+      - name: Apply SUSFS v2.4.0 and BakaSU inline hooks
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          SUSFS_DIR="$RUNNER_TEMP/susfs"
+          git init -q "$SUSFS_DIR"
+          git -C "$SUSFS_DIR" remote add origin "$SUSFS_REPO"
+          git -C "$SUSFS_DIR" fetch -q --depth 1 origin "$SUSFS_REF"
+          git -C "$SUSFS_DIR" checkout -q FETCH_HEAD
 
-            if ! grep -q "kernelsu" drivers/Makefile; then
-              printf "\nobj-\$(CONFIG_KSU) += kernelsu/\n" >> drivers/Makefile
-            fi
-
-            if ! grep -q "drivers/kernelsu/Kconfig" drivers/Kconfig; then
-              sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' drivers/Kconfig
-            fi
-          fi
-
-          # Branch Flop yang dipakai di workflow sudah membawa SUSFS
-          # kernel-side. Jangan menimpanya dengan patch kernel-4.14 lama:
-          # patch tersebut berbasis tree yang berbeda dan menghasilkan
-          # hunk/reject yang tidak kompatibel.
-          if [ ! -f fs/susfs.c ] || [ ! -f include/linux/susfs.h ]; then
-            echo "::error::Tree Flop tidak menyediakan SUSFS kernel-side (fs/susfs.c/include/linux/susfs.h)."
+          echo "Applying SUSFS 4.14 kernel patch"
+          rc=0
+          patch -p1 --fuzz=3 --no-backup-if-mismatch \
+            < "$SUSFS_DIR/Patches/Patch/susfs_patch_to_4.14.patch" || rc=$?
+          if [ "$rc" -ne 0 ] || find . -name '*.rej' -not -path './KernelSU/*' | grep -q .; then
+            echo "::error::SUSFS patch did not apply cleanly (exit $rc). Rejects:"
+            find . -name '*.rej' -not -path './KernelSU/*' -print || true
             exit 1
           fi
-          SUSFS_VERSION="$(sed -n 's/^#define SUSFS_VERSION "\(.*\)"/\1/p' include/linux/susfs.h | head -1)"
-          [ -n "$SUSFS_VERSION" ] || SUSFS_VERSION="unknown"
-          echo "SUSFS kernel-side: $SUSFS_VERSION"
 
-      - name: Adaptasi hook inline BaKSU untuk tree Flop
-        if: env.VARIANT == 'bakasu'
-        shell: bash
+          echo "Applying SUSFS inline hooks for BakaSU"
+          bash "$SUSFS_DIR/Patches/susfs_inline_hook_patches.sh"
+
+          # BakaSU main uses the 3-argument init.rc read hook. Jack's script
+          # still emits the old 1-argument prototype, so align it.
+          if grep -qF 'int ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr, size_t *count_ptr)' \
+               KernelSU/kernel/runtime/ksud_integration.c; then
+            python3 - <<'PY'
+          p = 'fs/read_write.c'
+          s = open(p).read()
+          s = s.replace(
+              'extern __attribute__((cold)) int ksu_handle_sys_read(unsigned int fd);',
+              'extern __attribute__((cold)) int ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr, size_t *count_ptr);'
+          )
+          s = s.replace(
+              'ksu_handle_sys_read(fd);',
+              'ksu_handle_sys_read(fd, &buf, &count);'
+          )
+          open(p, 'w').write(s)
+          PY
+          fi
+
+          # Jack's SUS_MAP hunk targets a newer smap_gather_stats() signature.
+          # On 4.14 this function is void, so hide the vma and skip its stats.
+          python3 - <<'PY'
+          p = 'fs/proc/task_mmu.c'
+          s = open(p).read()
+          if 'goto skip_sus_map_walk;' in s:
+              start = s.index('#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n\tif (vma->vm_file')
+              end_marker = 'goto skip_sus_map_walk;\n\t}\n#endif\n'
+              end = s.index(end_marker, start) + len(end_marker)
+              s = s[:start] + (
+                  '#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n'
+                  '\t/* 4.14 smap_gather_stats() is void: just skip this vma. */\n'
+                  '\tif (vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n'
+                  '\t\treturn;\n'
+                  '#endif\n'
+              ) + s[end:]
+              s = s.replace('#ifdef CONFIG_KSU_SUSFS_SUS_MAP\nskip_sus_map_walk:\n#endif\n', '')
+          
+              needle = (
+                  'static int show_smap(struct seq_file *m, void *v)\n{\n'
+                  '\tstruct vm_area_struct *vma = v;\n'
+                  '\tstruct mem_size_stats mss;\n'
+              )
+              marker = (
+                  '#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n'
+                  '\tif (vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n'
+                  '\t\treturn 0;\n'
+                  '#endif\n'
+              )
+              if needle in s and marker not in s:
+                  s = s.replace(needle, needle + '\n' + marker, 1)
+              open(p, 'w').write(s)
+              print('Patched task_mmu.c for the 4.14 smap_gather_stats() signature')
+          else:
+              print('task_mmu.c already matches the 4.14 signature')
+          PY
+
+          # This vendor scheduler reads task_struct.cpu_prefer whenever
+          # MTK_SCHED_BOOST is enabled, but the field is only exposed for
+          # MTK_TASK_TURBO. Expose it under the guard the users actually use.
+          python3 - <<'PY'
+          import re
+          p = 'include/linux/sched.h'
+          s = open(p).read()
+          s2 = re.sub(
+              r'#ifdef CONFIG_MTK_TASK_TURBO(\n\s*int\s+cpu_prefer;)',
+              r'#ifdef CONFIG_MTK_SCHED_BOOST\1',
+              s,
+              count=1,
+          )
+          if s2 != s:
+              open(p, 'w').write(s2)
+              print('Patched cpu_prefer guard for MTK_SCHED_BOOST')
+          else:
+              print('cpu_prefer guard already matches')
+          PY
+
+          # Fail early if a hook required by BakaSU's inline_hook_check.mk is missing.
+          for pair in \
+            "ksu_handle_execveat fs/exec.c" \
+            "ksu_handle_faccessat fs/open.c" \
+            "ksu_handle_sys_read fs/read_write.c" \
+            "ksu_handle_stat fs/stat.c" \
+            "ksu_handle_vfs_fstat fs/stat.c" \
+            "ksu_handle_sys_reboot kernel/reboot.c" \
+            "ksu_handle_setresuid kernel/sys.c" \
+            "ksu_handle_input_handle_event drivers/input/input.c"; do
+            set -- $pair
+            grep -qF "$1" "$2" || {
+              echo "::error::Missing BakaSU SUSFS hook '$1' in $2"
+              exit 1
+            }
+          done
+
+          # This d0g tree has no DTBO overlay list, but mtk's drvgen rule still
+          # creates dtboimg.cfg. Touch the temp file so an empty list is valid.
+          python3 - <<'PY'
+          p = 'scripts/drvgen/drvgen.mk'
+          s = open(p).read()
+          needle = '$(foreach f,$(ABS_DTB_FILES),$(call mk_dtboimg_cfg,$(f),$@.tmp))'
+          if '\t@touch $@.tmp' not in s and '\t' + needle in s:
+              s = s.replace('\t' + needle, '\t' + needle + '\n\t@touch $@.tmp')
+              open(p, 'w').write(s)
+              print('Patched MTK dtboimg rule for an empty DTBO list')
+          else:
+              print('MTK dtboimg rule already handles an empty DTBO list')
+          PY
+
+          echo "SUSFS $(grep -m1 '^#define SUSFS_VERSION' include/linux/susfs.h)"
+          echo "SUSFS setup complete"
+
+      - name: Configure kernel
         working-directory: kernel
         run: |
           set -euo pipefail
-          python3 - <<'PY'
-          from pathlib import Path
-          import re
-
-          root = Path(".")
-
-          def replace(path, old, new, count=None):
-              file = root / path
-              text = file.read_text()
-              found = text.count(old)
-              expected = count if count is not None else found
-              if found != expected:
-                  raise SystemExit(f"{path}: expected {expected} matches, found {found}")
-              file.write_text(text.replace(old, new, found))
-
-          def replace_re(path, pattern, replacement):
-              file = root / path
-              text = file.read_text()
-              updated, found = re.subn(pattern, replacement, text, count=1, flags=re.S)
-              if found != 1:
-                  raise SystemExit(f"{path}: hook pattern not found")
-              file.write_text(updated)
-
-          # Flop's original hooks are guarded for KernelSU-Next's manual
-          # mode. BakaSU's SUSFS inline mode must own these call sites.
-          replace(
-              "fs/exec.c",
-              "#if defined(CONFIG_KSU_MANUAL_HOOK)",
-              "#if defined(CONFIG_KSU_SUSFS)",
-              2,
-          )
-          replace(
-              "fs/open.c",
-              "#ifdef CONFIG_KSU_MANUAL_HOOK",
-              "#ifdef CONFIG_KSU_SUSFS",
-              2,
-          )
-          replace(
-              "kernel/reboot.c",
-              "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
-              "\tret = ksu_handle_sys_reboot",
-              "#if defined(CONFIG_KSU_MANUAL_HOOK) || defined(CONFIG_KSU_SUSFS)\n"
-              "\tret = ksu_handle_sys_reboot",
-              1,
-          )
-          replace(
-              "kernel/sys.c",
-              "#if defined(CONFIG_KSU_MANUAL_HOOK) && !defined(CONFIG_KSU_RKSU)",
-              "#if (defined(CONFIG_KSU_MANUAL_HOOK) || "
-              "defined(CONFIG_KSU_SUSFS)) && !defined(CONFIG_KSU_RKSU)",
-              2,
-          )
-
-          # Replace the old KSU-Next read hook with BakaSU's three-argument
-          # SUSFS hook and remove the incompatible boolean hook symbol.
-          replace_re(
-              "fs/read_write.c",
-              r"#ifdef CONFIG_KSU_MANUAL_HOOK\n"
-              r"#if !defined\(CONFIG_KSU_SUKI\).*?#endif\n#endif\n\n"
-              r"SYSCALL_DEFINE3\(read",
-              "#ifdef CONFIG_KSU_SUSFS\n"
-              "extern int ksu_handle_sys_read(unsigned int fd, "
-              "char __user **buf_ptr,\n"
-              "\t\t\tsize_t *count_ptr);\n"
-              "#endif\n\n"
-              "SYSCALL_DEFINE3(read",
-          )
-          replace_re(
-              "fs/read_write.c",
-              r"#ifdef CONFIG_KSU_MANUAL_HOOK\n"
-              r"#if !defined\(CONFIG_KSU_SUKI\).*?#endif\n#endif\n"
-              r"\tif \(f\.file\)",
-              "#ifdef CONFIG_KSU_SUSFS\n"
-              "\tksu_handle_sys_read(fd, &buf, &count);\n"
-              "#endif\n"
-              "\tif (f.file)",
-          )
-
-          # Use BakaSU's hook directly; the old KSU-Next bool/static-key
-          # symbols are incompatible with current SUSFS.
-          replace_re(
-              "drivers/input/input.c",
-              r"#ifdef CONFIG_KSU_MANUAL_HOOK\n"
-              r"#if defined\(CONFIG_KSU_SUKI\).*?#endif\n"
-              r"extern int ksu_handle_input_handle_event"
-              r"\(unsigned int \*type, unsigned int \*code, int \*value\);\n"
-              r"#endif",
-              "#ifdef CONFIG_KSU_SUSFS\n"
-              "extern int ksu_handle_input_handle_event("
-              "unsigned int *type, unsigned int *code, int *value);\n"
-              "#endif",
-          )
-          replace_re(
-              "drivers/input/input.c",
-              r"#ifdef CONFIG_KSU_MANUAL_HOOK\n"
-              r"#if defined\(CONFIG_KSU_SUKI\).*?#endif\n"
-              r"\t\tksu_handle_input_handle_event"
-              r"\(&type, &code, &value\);\n#endif",
-              "#ifdef CONFIG_KSU_SUSFS\n"
-              "\tksu_handle_input_handle_event(&type, &code, &value);\n"
-              "#endif",
-          )
-
-          stat = root / "fs/stat.c"
-          text = stat.read_text()
-          text = text.replace(
-              "#if defined(CONFIG_KSU_MANUAL_HOOK)\n"
-              "extern __attribute__((hot, always_inline)) int ksu_handle_stat",
-              "#if defined(CONFIG_KSU_MANUAL_HOOK) || defined(CONFIG_KSU_SUSFS)\n"
-              "extern __attribute__((hot, always_inline)) int ksu_handle_stat",
-              1,
-          )
-          text = text.replace(
-              "#if defined(CONFIG_KSU_MANUAL_HOOK)\n"
-              "\tksu_handle_stat(&dfd, &filename, &flag);",
-              "#if defined(CONFIG_KSU_MANUAL_HOOK) || defined(CONFIG_KSU_SUSFS)\n"
-              "\tksu_handle_stat(&dfd, &filename, &flag);",
-          )
-          if text.count("ksu_handle_vfs_fstat(int fd") != 0:
-              raise SystemExit("fs/stat.c: vfs_fstat hook already present")
-          text = text.replace(
-              "#include <asm/unistd.h>\n",
-              "#include <asm/unistd.h>\n\n"
-              "#ifdef CONFIG_KSU_SUSFS\n"
-              "extern void ksu_handle_vfs_fstat(int fd, loff_t *kstat_size_ptr);\n"
-              "#endif\n",
-              1,
-          )
-          native = (
-              "\tint error = vfs_fstat(fd, &stat);\n\n"
-              "\tif (!error)\n"
-              "\t\terror = cp_new_stat(&stat, statbuf);"
-          )
-          native_hooked = (
-              "\tint error = vfs_fstat(fd, &stat);\n\n"
-              "#ifdef CONFIG_KSU_SUSFS\n"
-              "\tif (!error)\n"
-              "\t\tksu_handle_vfs_fstat(fd, &stat.size);\n"
-              "#endif\n"
-              "\tif (!error)\n"
-              "\t\terror = cp_new_stat(&stat, statbuf);"
-          )
-          if text.count(native) != 1:
-              raise SystemExit("fs/stat.c: native fstat site not found")
-          text = text.replace(native, native_hooked, 1)
-          compat = (
-              "\tint error = vfs_fstat(fd, &stat);\n\n"
-              "\tif (!error)\n"
-              "\t\terror = cp_new_stat64(&stat, statbuf);"
-          )
-          compat_hooked = (
-              "\tint error = vfs_fstat(fd, &stat);\n\n"
-              "#ifdef CONFIG_KSU_SUSFS\n"
-              "\tif (!error)\n"
-              "\t\tksu_handle_vfs_fstat(fd, &stat.size);\n"
-              "#endif\n"
-              "\tif (!error)\n"
-              "\t\terror = cp_new_stat64(&stat, statbuf);"
-          )
-          if text.count(compat) != 1:
-              raise SystemExit("fs/stat.c: compat fstat site not found")
-          stat.write_text(text.replace(compat, compat_hooked, 1))
-
-          # BakaSU v4.2 adds this command unconditionally, but the
-          # SUSFS v2.2.0 kernel in Flop has no matching command/API.
-          dispatch = root / "drivers/kernelsu/supercall/dispatch.c"
-          text = dispatch.read_text()
-          text, removed = re.subn(
-              r"(?ms)^    case CMD_SUSFS_SET_SUS_PATH_UID_FILTER: \{\n"
-              r".*?^    \}\n",
-              "",
-              text,
-              count=1,
-          )
-          if removed != 1:
-              raise SystemExit("dispatch.c: SUS_PATH_UID_FILTER case not found")
-          if "CMD_SUSFS_SET_SUS_PATH_UID_FILTER" in text:
-              raise SystemExit("dispatch.c: unsupported SUS_PATH_UID_FILTER identifier remains")
-          dispatch.write_text(text)
-
-          # These hooks were introduced after the SUSFS v2.2 API already
-          # embedded in Flop. Keep the compatible BakaSU code, but omit
-          # only the newer callbacks which would otherwise remain undefined.
-          for path, call in (
-              (
-                  "drivers/kernelsu/selinux/sepolicy.c",
-                  "        susfs_add_sus_avd_allowed_by_type"
-                  "(src->value, tgt->value, cls->value, node->datum.u.data);",
-              ),
-              (
-                  "drivers/kernelsu/selinux/sepolicy.c",
-                  "    susfs_add_sus_type(type_name, type->value);",
-              ),
-              (
-                  "drivers/kernelsu/manager/throne_tracker.c",
-                  "    susfs_parse_sus_path_app_strings();",
-              ),
-          ):
-              file = root / path
-              text = file.read_text()
-              if text.count(call) != 1:
-                  raise SystemExit(f"{path}: SUSFS compatibility callback not found")
-              text = text.replace(
-                  call,
-                  "#if 0 /* unavailable in Flop SUSFS v2.2.0 */\n"
-                  + call
-                  + "\n#endif",
-                  1,
-              )
-              file.write_text(text)
-
-          incompatible = (
-              "fs/read_write.c",
-              "drivers/input/input.c",
-              "fs/exec.c",
-              "fs/stat.c",
-          )
-          old_hooks = r"ksu_(vfs_read_hook|input_hook|execveat_hook|init_rc_hook)"
-          for path in incompatible:
-              if re.search(old_hooks, (root / path).read_text()):
-                  raise SystemExit(f"{path}: incompatible KSU-Next hook remains")
-          PY
-
-      - name: Diagnostik repo Flop & KSU
-        shell: bash
-        working-directory: kernel
-        run: |
-          {
-            echo "## Diagnostik Flop & KSU"
-            echo '```'
-            ls arch/arm64/configs/*.config
-            echo
-            echo "Simbol Kconfig KSU yang tersedia:"
-            grep -rhE '^config KSU' drivers/kernelsu drivers/sukisu drivers/xxksu 2>/dev/null | sort -u | head -60
-            echo
-            ls floppy_utils scripts/package | head -40
-            echo '```'
-          } | tee -a "$GITHUB_STEP_SUMMARY"
-
-      - name: Susun fragment config (KSU + SuSFS + NetHunter + Tuning)
-        shell: bash
-        working-directory: kernel
-        run: |
-          C=arch/arm64/configs
-
-          case "$VARIANT" in
-            bakasu) KSU_FRAG=bakasu.config
-                    {
-                      echo 'CONFIG_KSU=y'
-                    } > $C/$KSU_FRAG
-                    ;;
-            suki)  KSU_FRAG=sukisu.config
-                    {
-                      echo 'CONFIG_KSU=y'
-                      echo 'CONFIG_KSU_SUKI=y'
-                    } > $C/$KSU_FRAG
-                    ;;
-            xxksu) KSU_FRAG=xxksu.config
-                    {
-                      echo 'CONFIG_KSU=y'
-                    } > $C/$KSU_FRAG
-                    ;;
-            next)
-              KSU_FRAG=$(grep -l 'CONFIG_KSU_NEXT=y' $C/*.config 2>/dev/null | grep -v -E 'suki|xxksu|bakasu' | head -1 | xargs -r -n1 basename || true)
-              if [ -z "$KSU_FRAG" ]; then
-                {
-                  echo 'CONFIG_KSU=y'
-                  echo 'CONFIG_KSU_NEXT=y'
-                  echo 'CONFIG_KSU_MANUAL_HOOK=y'
-                } > $C/ksunext-auto.config
-                KSU_FRAG=ksunext-auto.config
-              fi
-              ;;
-          esac
-          FRAGS="$KSU_FRAG"
-
-          # SuSFS config fragment
-          cat > $C/susfs-add.config <<'EOF'
+          cat > "$RUNNER_TEMP/bakasu-susfs.fragment" <<'EOF'
+          CONFIG_KSU=y
           CONFIG_KSU_SUSFS=y
+          CONFIG_KSU_MULTI_MANAGER_SUPPORT=y
+          # CONFIG_KSU_MANUAL_HOOK is not set
+          # CONFIG_KSU_TRACEPOINT_HOOK is not set
+          
+          CONFIG_KALLSYMS=y
+          CONFIG_KALLSYMS_ALL=y
+          CONFIG_THREAD_INFO_IN_TASK=y
+          
           CONFIG_KSU_SUSFS_SUS_PATH=y
           CONFIG_KSU_SUSFS_SUS_MOUNT=y
           CONFIG_KSU_SUSFS_SUS_KSTAT=y
-          # CONFIG_KSU_SUSFS_TRY_UMOUNT is not set
           CONFIG_KSU_SUSFS_SPOOF_UNAME=y
           CONFIG_KSU_SUSFS_ENABLE_LOG=y
           CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
           CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
           CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
           CONFIG_KSU_SUSFS_SUS_MAP=y
-          # BakaSU terbaru punya priority UID filter, tetapi SUSFS v2.2.0
-          # di tree Flop belum menyediakan API kernel-side-nya.
-          # CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER is not set
+          CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y
+          
+          CONFIG_LOCALVERSION="-perf"
+          # CONFIG_LOCALVERSION_AUTO is not set
           EOF
-          FRAGS="$FRAGS susfs-add.config"
 
-          # NetHunter
-          if [ "$NH" = "true" ]; then
-            PAT='NETHUNTER_[A-Z_]+|WLAN_VENDOR_[A-Z0-9_]+|CFG80211_WEXT|LIB80211|MAC80211[A-Z0-9_]*|ATH_COMMON|ATH9K[A-Z0-9_]*|ATH6KL[A-Z0-9_]*|CARL9170[A-Z0-9_]*|MT7601U|MT76_[A-Z0-9_]+|MT76x0U|MT76x2U|MT76x2_COMMON|RT2X00[A-Z0-9_]*|RT2500USB|RT2800USB[A-Z0-9_]*|RT2800_LIB|RT73USB|RTL8187[A-Z0-9_]*|RTL8192CU|RTL8192C_COMMON|RTL8XXXU[A-Z0-9_]*|RTLWIFI|RTLWIFI_USB|RTL_CARDS|ZD1211RW|USB_ZD1201|LIBERTAS|EEPROM_93CX6|CRC_ITU_T|CRYPTO_CCM|BT_[A-Z0-9_]+|CAN|CAN_[A-Z0-9_]+|NET_EMATCH_CANID|SYSVIPC[A-Z_]*|POSIX_MQUEUE[A-Z_]*|USB_ACM|USB_CONFIGFS_(ACM|ECM_SUBSET|EEM|OBEX|RNDIS|SERIAL)|USB_F_(ACM|EEM|OBEX|RNDIS|SERIAL|SUBSET)|USB_U_SERIAL|USB_NET_RNDIS_WLAN|USB_RTL8150|USB_SERIAL[A-Z0-9_]*|USB_MON|MEDIA_SDR_SUPPORT|MEDIA_USB_SUPPORT|MEDIA_TUNER_MSI001|USB_AIRSPY|USB_HACKRF|USB_MSI2500'
-            grep -E "^CONFIG_(${PAT})=(y|m)$" ../ik/$C/nethunter_defconfig > $C/nh-add.config || true
-            echo 'CONFIG_LOCALVERSION="-Floppy-BaKSU-SUSFS-NH"' >> $C/nh-add.config
-            case "$WIFI" in
-              eus) DPAT='RTL8188EU' ;;
-              all) DPAT='RTL8188EU|RTL8188FU|88XXAU|RTL8822BU' ;;
-              *)   DPAT='' ;;
-            esac
-            if [ -n "$DPAT" ]; then
-              grep -E "^CONFIG_(${PAT})=(y|m)$" ../ik/$C/nethunter_defconfig | sed -E '/^CONFIG_RTL8188EU=/ s/=m$/=y/; /^CONFIG_RTL8188EU=/! s/=y$/=m/' >> $C/nh-add.config || true
-            fi
-            FRAGS="$FRAGS nh-add.config"
+          rm -rf out
+          MAKE_ARGS=(
+            O=out ARCH=arm64
+            LLVM=1
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+            CLANG_TRIPLE=aarch64-linux-gnu-
+          )
+
+          if [ "${POLLY_OK:-0}" != "1" ]; then
+            echo "Disabling unsupported Polly flags in Makefile"
+            sed -i '/KBUILD_CFLAGS.*-mllvm -polly /,/polly-ast-detect-parallel/ s/^/# /' Makefile
+            grep -q '^# KBUILD_CFLAGS.*-mllvm -polly' Makefile || {
+              echo "::error::Could not disable the unsupported Polly flags"
+              exit 1
+            }
           fi
 
-          # Tuning jaringan + governor CPU
-          if [ "$TUNE" = "true" ]; then
-            cat > $C/tuning.config <<'EOF'
-          CONFIG_TCP_CONG_ADVANCED=y
-          CONFIG_TCP_CONG_BBR=y
-          CONFIG_TCP_CONG_CUBIC=y
-          CONFIG_DEFAULT_BBR=y
-          CONFIG_DEFAULT_TCP_CONG="bbr"
-          CONFIG_NET_SCH_FQ=y
-          CONFIG_NET_SCH_FQ_CODEL=y
-          CONFIG_DEFAULT_FQ_CODEL=y
-          CONFIG_DEFAULT_NET_SCH="fq_codel"
-          CONFIG_CPU_FREQ_GOV_SCHEDUTIL=y
-          CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL=y
-          CONFIG_CPU_FREQ_GOV_PERFORMANCE=y
-          CONFIG_CPU_FREQ_GOV_POWERSAVE=y
-          CONFIG_CPU_FREQ_GOV_USERSPACE=y
-          CONFIG_CPU_FREQ_GOV_ONDEMAND=y
-          EOF
-            FRAGS="$FRAGS tuning.config"
-          fi
+          make -j"$(nproc)" "${MAKE_ARGS[@]}" "$DEFCONFIG"
+          scripts/kconfig/merge_config.sh -m -O out out/.config "$RUNNER_TEMP/bakasu-susfs.fragment"
+          make -j"$(nproc)" "${MAKE_ARGS[@]}" olddefconfig
 
-          echo "Fragment dipakai: $FRAGS"
-          echo "FRAGS=$FRAGS" >> "$GITHUB_ENV"
-
-      - name: Port driver Realtek custom dari ikteach
-        if: env.NH == 'true' && env.WIFI != 'none'
-        shell: bash
-        working-directory: kernel
-        run: |
-          R=drivers/net/wireless/realtek
-          IKR=../ik/$R
-          case "$WIFI" in
-            eus) DIRS="rtl8188eus" ;;
-            *)   DIRS="rtl8188eus rtl8188fu rtl8812au rtl88x2bu rtl8822bu" ;;
-          esac
-          for d in $DIRS; do
-            if [ -e "$IKR/$d" ]; then
-              cp -a "$IKR/$d" "$R/" && echo "disalin: $d"
-            else
-              echo "::warning::tidak ada di ikteach: $d"
-            fi
-          done
-          for f in Kconfig Makefile; do
-            grep -vxFf "$R/$f" "$IKR/$f" > /tmp/added-$f || true
-            : > /tmp/sel-$f
-            for d in $DIRS; do grep -F "$d" /tmp/added-$f >> /tmp/sel-$f || true; done
-            printf '\n' >> "$R/$f"
-            awk '!seen[$0]++' /tmp/sel-$f >> "$R/$f"
+          for opt in \
+            CONFIG_KSU \
+            CONFIG_KSU_SUSFS \
+            CONFIG_KSU_SUSFS_SUS_PATH \
+            CONFIG_KSU_SUSFS_SUS_MOUNT \
+            CONFIG_KSU_SUSFS_SUS_KSTAT \
+            CONFIG_KSU_SUSFS_SPOOF_UNAME \
+            CONFIG_KSU_SUSFS_ENABLE_LOG \
+            CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
+            CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
+            CONFIG_KSU_SUSFS_OPEN_REDIRECT \
+            CONFIG_KSU_SUSFS_SUS_MAP \
+            CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER \
+            CONFIG_KALLSYMS_ALL \
+            CONFIG_THREAD_INFO_IN_TASK; do
+            grep -q "^$opt=y" out/.config || {
+              echo "::error::Required config $opt was not enabled"
+              exit 1
+            }
           done
 
-      - name: Generate .config
-        shell: bash
-        working-directory: kernel
-        run: |
-          export PATH=/tmp/cc:/usr/lib/llvm-19/bin:$PATH
-          make $MAKE_ARGS vendor/trinket-perf_defconfig vendor/ginkgo.config vendor/xiaomi-trinket.config $FRAGS
-
-      - name: Cek config akhir
-        shell: bash
-        working-directory: kernel
-        run: |
-          cp out/.config ../final.config
-          if ! grep -q '^CONFIG_KSU=y' out/.config; then
-            echo "::error::CONFIG_KSU tidak aktif di .config akhir."
+          grep -q '^# CONFIG_KSU_MANUAL_HOOK is not set' out/.config || {
+            echo "::error::CONFIG_KSU_MANUAL_HOOK must be disabled (inline hook mode)"
             exit 1
-          fi
-          if ! grep -q '^CONFIG_KSU_SUSFS=y' out/.config; then
-            echo "::error::CONFIG_KSU_SUSFS tidak aktif di .config akhir."
+          }
+          grep -q '^# CONFIG_KSU_TRACEPOINT_HOOK is not set' out/.config || {
+            echo "::error::CONFIG_KSU_TRACEPOINT_HOOK must be disabled (inline hook mode)"
             exit 1
-          fi
+          }
+          grep -q '^CONFIG_LOCALVERSION="-perf"' out/.config || {
+            echo "::error::CONFIG_LOCALVERSION was not applied"
+            exit 1
+          }
+          grep -q '^# CONFIG_LOCALVERSION_AUTO is not set' out/.config || {
+            echo "::error::CONFIG_LOCALVERSION_AUTO must be disabled"
+            exit 1
+          }
 
-      - name: Fix konflik simbol ath9k_htc vs qcacld
-        if: ${{ inputs.nethunter }}
-        shell: bash
-        working-directory: kernel
-        run: |
-          D=drivers/net/wireless/ath/ath9k
-          grep -rlE '\bhtc_(start|stop|connect_service)\b' $D | xargs -r sed -i -E 's/\bhtc_(start|stop|connect_service)\b/htc_\1_ath9k/g' || true
+          echo "Kernel config OK"
+          grep -E '^CONFIG_(KSU|KALLSYMS|THREAD_INFO_IN_TASK|LOCALVERSION)' out/.config | head -n 30
 
       - name: Build kernel
-        shell: bash
-        working-directory: kernel
-        run: |
-          export PATH=/tmp/cc:/usr/lib/llvm-19/bin:$PATH
-          export KCFLAGS="-Wno-error -Wno-incompatible-function-pointer-types -Wno-int-conversion"
-          make $MAKE_ARGS -j"$(nproc --all)" 2>&1 | tee ../build.log
-
-      - name: Buat image DTBO Ginkgo
-        shell: bash
         working-directory: kernel
         run: |
           set -euo pipefail
-          DTBO="out/arch/arm64/boot/dts/xiaomi/ginkgo-trinket-overlay.dtbo"
-          DTB="out/arch/arm64/boot/dts/xiaomi/qcom-base/trinket.dtb"
-          if [ ! -s "$DTBO" ]; then
-            echo "::error::Overlay DTBO Ginkgo tidak ditemukan: $DTBO"
-            exit 1
-          fi
-          if [ ! -s "$DTB" ]; then
-            echo "::error::DTB Trinket tidak ditemukan: $DTB"
-            exit 1
-          fi
-          mkdir -p out/dtbotmp
-          python3 scripts/dtc/libfdt/mkdtboimg.py create out/dtbotmp/dtbo.img \
-            --custom0=0x00000000 --custom1=0x00000000 --page_size=4096 "$DTBO"
-          test -s out/dtbotmp/dtbo.img
+          set -o pipefail
 
-      - name: Statistik ccache
-        if: always()
-        shell: bash
-        run: ccache -s || true
+          export KBUILD_BUILD_USER="BakaSU-CI"
+          export KBUILD_BUILD_HOST="github-actions"
+          export KBUILD_BUILD_TIMESTAMP="$(date -u '+%a %b %d %H:%M:%S UTC %Y')"
 
-      - name: Kumpulkan modul WiFi (.ko)
-        if: env.NH == 'true' && env.WIFI == 'all'
-        shell: bash
-        run: |
-          mkdir -p wifi-modules
-          find kernel/out/drivers/net/wireless/realtek -name '*.ko' -exec cp -v {} wifi-modules/ \; || true
+          MAKE_ARGS=(
+            O=out ARCH=arm64
+            LLVM=1
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+            CLANG_TRIPLE=aarch64-linux-gnu-
+          )
 
-      - name: Bungkus AnyKernel3
-        shell: bash
+          # This vendor tree keeps some MTK include paths in
+          # kernel/Makefile's subdir-ccflags-y, which is not propagated by
+          # this old Kbuild. Add them explicitly for every object.
+          VENDOR_INCLUDES="\
+            -I$PWD/drivers/misc/mediatek/include \
+            -I$PWD/drivers/misc/mediatek/include/mt-plat \
+            -I$PWD/drivers/misc/mediatek/mtprof \
+            -I$PWD/drivers/misc/mediatek/sched \
+            -I$PWD/drivers/misc/mediatek/base/power/mcdi/include"
+          KCFLAGS="$VENDOR_INCLUDES \
+            -Wno-error=implicit-function-declaration \
+            -Wno-error=implicit-int \
+            -Wno-error=int-conversion \
+            -Wno-error=incompatible-pointer-types \
+            -Wno-error=incompatible-function-pointer-types \
+            -Wno-error=strict-prototypes \
+            -Wno-error=date-time"
+
+          make -j"$(nproc)" "${MAKE_ARGS[@]}" KCFLAGS="$KCFLAGS" \
+            Image.gz-dtb 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+
+      - name: Verify kernel
+        working-directory: kernel
         run: |
           set -euo pipefail
-          B=kernel/out/arch/arm64/boot
-          DTBO=kernel/out/dtbotmp/dtbo.img
-          DTB=kernel/out/arch/arm64/boot/dts/xiaomi/qcom-base/trinket.dtb
-          for image in "$B/Image.gz-dtb" "$DTBO" "$DTB"; do
-            if [ ! -s "$image" ]; then
-              echo "::error::Image kernel/DTBO/DTB tidak lengkap: $image"
-              exit 1
-            fi
-          done
-          git clone --depth=1 -b floppy-reborn https://github.com/Flopster101/AnyKernel3 ak3
-          rm -rf ak3/.git ak3/.github ak3/README.md
-          cp $B/Image.gz-dtb ak3/
-          cp "$DTBO" ak3/dtbo.img
-          cp "$DTB" ak3/dtb
-          ZIP="Ginkgo-Flop-${VARIANT}-BaKSU-SuSFS-$(date +%Y%m%d-%H%M).zip"
-          (cd ak3 && zip -r9 "../$ZIP" . -x '.git*' '*placeholder')
-          echo "ZIP=$ZIP" >> "$GITHUB_ENV"
 
-      - name: Upload zip kernel
+          IMG="out/arch/arm64/boot/Image.gz-dtb"
+          if [ ! -f "$IMG" ]; then
+            for candidate in \
+              out/arch/arm64/boot/Image.gz \
+              out/arch/arm64/boot/Image; do
+              if [ -f "$candidate" ]; then IMG="$candidate"; break; fi
+            done
+          fi
+          test -s "$IMG" || {
+            echo "::error::Kernel image not found under out/arch/arm64/boot/"
+            find out/arch/arm64/boot -maxdepth 2 -type f | head -n 50
+            exit 1
+          }
+
+          test -s out/vmlinux
+          NM="${CLANG_BIN}/llvm-nm"
+          "$NM" --defined-only out/vmlinux | grep -qw susfs_init
+          "$NM" --defined-only out/vmlinux | grep -qw ksu_handle_execveat
+          "$NM" --defined-only out/vmlinux | grep -qw ksu_handle_stat
+          "$NM" --defined-only out/vmlinux | grep -qw ksu_handle_setresuid
+
+          grep -q 'BakaSU: using SuSFS Inline hook' "$GITHUB_WORKSPACE/build.log"
+          grep -q 'SUSFS_VERSION: v2.4.0' "$GITHUB_WORKSPACE/build.log"
+
+          echo "Kernel image: $IMG ($(du -h "$IMG" | cut -f1))"
+          cat out/include/config/kernel.release
+
+      - name: Package AnyKernel3
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+
+          IMG="out/arch/arm64/boot/Image.gz-dtb"
+          if [ ! -f "$IMG" ]; then
+            for candidate in \
+              out/arch/arm64/boot/Image.gz \
+              out/arch/arm64/boot/Image; do
+              if [ -f "$candidate" ]; then IMG="$candidate"; break; fi
+            done
+          fi
+          test -s "$IMG"
+
+          mkdir -p "$GITHUB_WORKSPACE/artifacts"
+          KERNEL_RELEASE="$(cat out/include/config/kernel.release | tr '/' '_')"
+          DATE="$(date -u +%Y%m%d-%H%M)"
+
+          AK3="$RUNNER_TEMP/AnyKernel3"
+          # selene-tested AnyKernel3 fork (A/B slots, MTK boot layout).
+          git clone --depth 1 -b Hydrogen https://github.com/noticesax/AnyKernel3.git "$AK3"
+          cp "$IMG" "$AK3/"
+
+          # selene uses A/B slots: by-name has boot_a/boot_b, not boot.
+          cat > "$AK3/anykernel.sh" <<'EOF'
+          ### AnyKernel3 Ramdisk Mod Script
+          ## osm0sis @ xda-developers
+
+          properties() { '
+          kernel.string=BakaSU + SUSFS kernel for Xiaomi Redmi 10 (selene)
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=selene
+          device.name2=selenes
+          device.name3=selene_global
+          supported.versions=
+          supported.patchlevels=
+          '; }
+
+          attributes() {
+          set_perm_recursive 0 0 755 644 $ramdisk/*;
+          set_perm_recursive 0 0 750 750 $ramdisk/init* $ramdisk/sbin;
+          }
+
+          block=/dev/block/platform/bootdevice/by-name/boot;
+          is_slot_device=1;
+          ramdisk_compression=auto;
+          patch_vbmeta_flag=auto;
+
+          . tools/ak3-core.sh && attributes;
+
+          dump_boot;
+          write_boot;
+          EOF
+          chmod +x "$AK3/anykernel.sh"
+
+          ZIP_NAME="BakaSU-SUSFS-selene-${KERNEL_RELEASE}-${DATE}.zip"
+          (
+            cd "$AK3"
+            zip -r9 "$GITHUB_WORKSPACE/artifacts/$ZIP_NAME" . \
+              -x '.git/*' -x '.github/*' -x 'README.md' -x '*.placeholder'
+          )
+
+          cp "$IMG" "$GITHUB_WORKSPACE/artifacts/$(basename "$IMG")"
+          cp out/.config "$GITHUB_WORKSPACE/artifacts/final.config"
+          cp "$GITHUB_WORKSPACE/build.log" "$GITHUB_WORKSPACE/artifacts/build.log"
+
+          if [ -f out/arch/arm64/boot/dtbo.img ]; then
+            cp out/arch/arm64/boot/dtbo.img "$GITHUB_WORKSPACE/artifacts/dtbo.img"
+          fi
+
+          echo "Artifacts:"
+          ls -lh "$GITHUB_WORKSPACE/artifacts"
+
+      - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: kernel-zip
-          path: ${{ env.ZIP }}
+          name: BakaSU-SUSFS-selene-${{ github.run_number }}
+          path: artifacts/*
+          if-no-files-found: error
 
-      - name: Upload log dan config
-        if: always()
+      - name: Upload failure logs
+        if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: log-config
+          name: build-logs-${{ github.run_number }}
           path: |
             build.log
-            final.config
-          if-no-files-found: ignore
+            artifacts/*
+            kernel/**/*.rej
+          if-no-files-found: warn
+
+      - name: Create GitHub Release
+        if: github.ref_type == 'tag' || github.event.inputs.create_release == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.release_tag || (github.ref_type == 'tag' && github.ref_name) || format('selene-bakasu-susfs-{0}', github.run_number) }}
+          name: BakaSU + SUSFS selene ${{ github.ref_name }}
+          files: artifacts/*.zip
+          generate_release_notes: true
+
+      - name: Build summary
+        if: always()
+        run: |
+          {
+            echo "## BakaSU + SUSFS kernel for selene"
+            echo ""
+            echo "- Kernel source: \`$KERNEL_REPO\` (\`$KERNEL_BRANCH\`)"
+            echo "- Defconfig: \`$DEFCONFIG\`"
+            echo "- BakaSU: \`$BAKASU_REF\`"
+            echo "- SUSFS: \`$SUSFS_REF\` (v2.4.0, non-GKI 4.14)"
+            echo "- Clang: \`$CLANG_URL\`"
+            echo ""
+            echo "Flash the AnyKernel3 zip from the run artifacts, then install the matching BakaSU Manager APK."
+          } >> "$GITHUB_STEP_SUMMARY"
