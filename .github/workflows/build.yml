@@ -476,7 +476,8 @@ jobs:
             -Wno-error=incompatible-pointer-types \
             -Wno-error=incompatible-function-pointer-types \
             -Wno-error=strict-prototypes \
-            -Wno-error=date-time"
+            -Wno-error=date-time \
+            -Wno-error=single-bit-bitfield-constant-conversion"
 
           make -j"$(nproc)" "${MAKE_ARGS[@]}" KCFLAGS="$KCFLAGS" \
             Image.gz-dtb 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
