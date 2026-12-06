@@ -316,6 +316,47 @@ jobs:
               raise SystemExit('Could not locate rt1711_fault_status_clear() to patch')
           PY
 
+          # Remove the dead local index and actually track the best DP mode
+          # score; the vendor code otherwise triggers Clang's unused warning
+          # and keeps replacing the match with any later positive score.
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path('drivers/misc/mediatek/typec/tcpc/pd_dpm_alt_mode_dp.c')
+          source = path.read_text()
+          old_decl = "\tint local_index = -1, remote_index = -1;\n"
+          new_decl = "\tint remote_index = -1;\n"
+          old_selection = (
+              "\t\t\tif (match_score >  best_match_score) {\n"
+              "\t\t\t\tlocal_index = j;\n"
+              "\t\t\t\tremote_index = i;\n"
+          )
+          new_selection = (
+              "\t\t\tif (match_score > best_match_score) {\n"
+              "\t\t\t\tbest_match_score = match_score;\n"
+              "\t\t\t\tremote_index = i;\n"
+          )
+
+          changed = False
+          if old_decl in source:
+              source = source.replace(old_decl, new_decl, 1)
+              changed = True
+          elif new_decl not in source:
+              raise SystemExit('Could not locate local/remote DP mode index declaration')
+
+          if old_selection in source:
+              source = source.replace(old_selection, new_selection, 1)
+              changed = True
+          elif new_selection not in source:
+              raise SystemExit('Could not locate DP mode score selection block')
+
+          if changed:
+              path.write_text(source)
+              print('Patched DisplayPort mode scoring')
+          else:
+              print('DisplayPort mode scoring already patched')
+          PY
+
           # Fail early if a hook required by BakaSU's inline_hook_check.mk is missing.
           for pair in \
             "ksu_handle_execveat fs/exec.c" \
