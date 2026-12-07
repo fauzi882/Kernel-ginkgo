@@ -1,11 +1,12 @@
-name: Build A70 Kernel (BakaSU + SUSFS)
+name: Build a70q Kernel (crDroid 15, BakaSU + SUSFS)
 
-# Kernel: https://github.com/sm7150/a70qkernel (Samsung Galaxy A70, SM7150, Linux 4.14)
-# Root  : BakaSU (KernelSU fork) with SUSFS v2.4.0 inline hooks.
-# Extra : CPU governor variants + TCP Westwood/BBR + fq/fq_codel.
+# Target ROM  : crDroid 15.0 (Android 15) for Samsung Galaxy A70 (a70q)
+# Kernel tree : crdroidandroid/android_kernel_samsung_sm6150, branch 15.0
+#               Linux 4.14.190, defconfig a70q_defconfig
+# Root/hiding : BakaSU + SUSFS v2.4.0 inline hooks
+# Extra       : CPU governor variants + TCP Westwood/BBR + fq/fq_codel
 #
-# Workflow ini self-contained: source kernel, BakaSU, dan patch SUSFS di-clone
-# saat build, jadi bisa disimpan di repo kernel maupun repo build terpisah.
+# Packages the built Image.gz-dtb with upstream AnyKernel3 for a70q.
 
 on:
   workflow_dispatch:
@@ -13,19 +14,19 @@ on:
       kernel_repo:
         description: "URL repository kernel"
         required: false
-        default: "https://github.com/sm7150/a70qkernel.git"
+        default: "https://github.com/crdroidandroid/android_kernel_samsung_sm6150.git"
       kernel_branch:
         description: "Branch kernel"
         required: false
-        default: "lineage-17.1"
+        default: "15.0"
       defconfig:
         description: "Nama defconfig (tanpa path)"
         required: false
-        default: "fire_defconfig"
+        default: "a70q_defconfig"
       android_major_version:
-        description: "Versi Android: q (Android 10) atau r (Android 11)"
+        description: "Versi Android (crDroid 15 = v)"
         required: false
-        default: "q"
+        default: "v"
       bakasu_ref:
         description: "Commit/tag BakaSU"
         required: false
@@ -55,7 +56,7 @@ jobs:
       contents: write
     env:
       ARCH: arm64
-      ANDROID_MAJOR_VERSION: ${{ github.event.inputs.android_major_version || 'q' }}
+      ANDROID_MAJOR_VERSION: ${{ github.event.inputs.android_major_version || 'v' }}
       KBUILD_BUILD_USER: a70q
       KBUILD_BUILD_HOST: github-actions
       TOOLCHAINS: ${{ github.workspace }}/toolchains
@@ -110,7 +111,7 @@ jobs:
           grep -q 'source "drivers/kernelsu/Kconfig"' drivers/Kconfig || \
             sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' drivers/Kconfig
 
-      - name: Apply SUSFS 4.14 + a70q port
+      - name: Apply SUSFS 4.14 + a70q/crDroid port
         run: |
           set -euo pipefail
           cd kernel
@@ -125,140 +126,13 @@ jobs:
           SUSFS_PATCH="../susfs-src/Patches/Patch/susfs_patch_to_4.14.patch"
           test -f "$SUSFS_PATCH"
 
-          # fs/readdir.c Samsung berbeda dari basis patch; bagian itu dipasang
-          # terpisah lewat patch a70q di bawah.
-          awk 'BEGIN { skip=0 } /^diff --git / { skip=($0 ~ /fs\/readdir\.c/) } !skip' \
-            "$SUSFS_PATCH" > /tmp/susfs.patch
           rc=0
-          patch -p1 --fuzz=3 --no-backup-if-mismatch < /tmp/susfs.patch || rc=$?
+          patch -p1 --fuzz=3 --no-backup-if-mismatch < "$SUSFS_PATCH" || rc=$?
           if [ "$rc" -gt 1 ]; then
             echo "::error::patch SUSFS gagal (rc=$rc)"
             exit "$rc"
           fi
           test -f fs/susfs.c
-
-          base64 -d > /tmp/a70q-readdir.patch <<'B64'
-          LS0tIGEvZnMvcmVhZGRpci5jCisrKyBiL2ZzL3JlYWRkaXIuYwpAQCAtMjAsNiArMjAsMTIgQEAK
-          ICNpbmNsdWRlIDxsaW51eC9zeXNjYWxscy5oPgogI2luY2x1ZGUgPGxpbnV4L3VuaXN0ZC5oPgog
-          I2luY2x1ZGUgPGxpbnV4L2NvbXBhdC5oPgorI2lmZGVmIENPTkZJR19LU1VfU1VTRlMKKyNpbmNs
-          dWRlIDxsaW51eC9zdXNmc19kZWYuaD4KKyNlbmRpZiAvLyAjaWZkZWYgQ09ORklHX0tTVV9TVVNG
-          UworI2lmZGVmIENPTkZJR19LU1VfU1VTRlNfU1VTX1BBVEgKK2V4dGVybiBfX2F0dHJpYnV0ZV9f
-          KChob3QpKSBib29sIHN1c2ZzX2lzX2lub2RlX3N1c19wYXRoKHN0cnVjdCBpbm9kZSAqaW5vZGUp
-          OworI2VuZGlmIC8vICNpZmRlZiBDT05GSUdfS1NVX1NVU0ZTX1NVU19QQVRICiAKICNpbmNsdWRl
-          IDxsaW51eC91YWNjZXNzLmg+CiAKQEAgLTk1LDYgKzEwMSw5IEBACiBzdHJ1Y3QgcmVhZGRpcl9j
-          YWxsYmFjayB7CiAJc3RydWN0IGRpcl9jb250ZXh0IGN0eDsKIAlzdHJ1Y3Qgb2xkX2xpbnV4X2Rp
-          cmVudCBfX3VzZXIgKiBkaXJlbnQ7CisjaWZkZWYgQ09ORklHX0tTVV9TVVNGU19TVVNfUEFUSAor
-          CXN0cnVjdCBzdXBlcl9ibG9jayAqc2I7CisjZW5kaWYgLy8gI2lmZGVmIENPTkZJR19LU1VfU1VT
-          RlNfU1VTX1BBVEgKIAlpbnQgcmVzdWx0OwogfTsKIApAQCAtMTA1LDYgKzExNCw5IEBACiAJCWNv
-          bnRhaW5lcl9vZihjdHgsIHN0cnVjdCByZWFkZGlyX2NhbGxiYWNrLCBjdHgpOwogCXN0cnVjdCBv
-          bGRfbGludXhfZGlyZW50IF9fdXNlciAqIGRpcmVudDsKIAl1bnNpZ25lZCBsb25nIGRfaW5vOwor
-          I2lmZGVmIENPTkZJR19LU1VfU1VTRlNfU1VTX1BBVEgKKwlzdHJ1Y3QgaW5vZGUgKmlub2RlOwor
-          I2VuZGlmIC8vICNpZmRlZiBDT05GSUdfS1NVX1NVU0ZTX1NVU19QQVRICiAKIAlpZiAoYnVmLT5y
-          ZXN1bHQpCiAJCXJldHVybiAtRUlOVkFMOwpAQCAtMTEzLDYgKzEyNSwxOCBAQAogCQlidWYtPnJl
-          c3VsdCA9IC1FT1ZFUkZMT1c7CiAJCXJldHVybiAtRU9WRVJGTE9XOwogCX0KKyNpZmRlZiBDT05G
-          SUdfS1NVX1NVU0ZTX1NVU19QQVRICisJaW5vZGUgPSBpbG9va3VwKGJ1Zi0+c2IsIGlubyk7CisJ
-          aWYgKCFpbm9kZSkgeworCQlnb3RvIG9yaWdfZmxvdzsKKwl9CisJaWYgKHN1c2ZzX2lzX2lub2Rl
-          X3N1c19wYXRoKGlub2RlKSkgeworCQlpcHV0KGlub2RlKTsKKwkJcmV0dXJuIDA7CisJfQorCWlw
-          dXQoaW5vZGUpOworb3JpZ19mbG93OgorI2VuZGlmIC8vICNpZmRlZiBDT05GSUdfS1NVX1NVU0ZT
-          X1NVU19QQVRICiAJaWYgKGhpZGVfbmFtZShuYW1lLCBuYW1sZW4pICYmIGJ1Zi0+Y3R4LnJvbW50
-          KQogCQlyZXR1cm4gMDsKIAlidWYtPnJlc3VsdCsrOwpAQCAtMTQ2LDYgKzE3MCw5IEBACiAJaWYg
-          KCFmLmZpbGUpCiAJCXJldHVybiAtRUJBREY7CiAKKyNpZmRlZiBDT05GSUdfS1NVX1NVU0ZTX1NV
-          U19QQVRICisJYnVmLnNiID0gZi5maWxlLT5mX2lub2RlLT5pX3NiOworI2VuZGlmIC8vICNpZmRl
-          ZiBDT05GSUdfS1NVX1NVU0ZTX1NVU19QQVRICiAJZXJyb3IgPSBpdGVyYXRlX2RpcihmLmZpbGUs
-          ICZidWYuY3R4KTsKIAlpZiAoYnVmLnJlc3VsdCkKIAkJZXJyb3IgPSBidWYucmVzdWx0OwpAQCAt
-          MTcwLDYgKzE5Nyw5IEBACiBzdHJ1Y3QgZ2V0ZGVudHNfY2FsbGJhY2sgewogCXN0cnVjdCBkaXJf
-          Y29udGV4dCBjdHg7CiAJc3RydWN0IGxpbnV4X2RpcmVudCBfX3VzZXIgKiBjdXJyZW50X2RpcjsK
-          KyNpZmRlZiBDT05GSUdfS1NVX1NVU0ZTX1NVU19QQVRICisJc3RydWN0IHN1cGVyX2Jsb2NrICpz
-          YjsKKyNlbmRpZiAvLyAjaWZkZWYgQ09ORklHX0tTVV9TVVNGU19TVVNfUEFUSAogCXN0cnVjdCBs
-          aW51eF9kaXJlbnQgX191c2VyICogcHJldmlvdXM7CiAJaW50IGNvdW50OwogCWludCBlcnJvcjsK
-          QEAgLTE4NCw2ICsyMTQsOSBAQAogCXVuc2lnbmVkIGxvbmcgZF9pbm87CiAJaW50IHJlY2xlbiA9
-          IEFMSUdOKG9mZnNldG9mKHN0cnVjdCBsaW51eF9kaXJlbnQsIGRfbmFtZSkgKyBuYW1sZW4gKyAy
-          LAogCQlzaXplb2YobG9uZykpOworI2lmZGVmIENPTkZJR19LU1VfU1VTRlNfU1VTX1BBVEgKKwlz
-          dHJ1Y3QgaW5vZGUgKmlub2RlOworI2VuZGlmIC8vICNpZmRlZiBDT05GSUdfS1NVX1NVU0ZTX1NV
-          U19QQVRICiAKIAlidWYtPmVycm9yID0gLUVJTlZBTDsJLyogb25seSB1c2VkIGlmIHdlIGZhaWwu
-          LiAqLwogCWlmIChyZWNsZW4gPiBidWYtPmNvdW50KQpAQCAtMjAyLDYgKzIzNSwxOCBAQAogCQlp
-          ZiAoX19wdXRfdXNlcihvZmZzZXQsICZkaXJlbnQtPmRfb2ZmKSkKIAkJCWdvdG8gZWZhdWx0Owog
-          CX0KKyNpZmRlZiBDT05GSUdfS1NVX1NVU0ZTX1NVU19QQVRICisJaW5vZGUgPSBpbG9va3VwKGJ1
-          Zi0+c2IsIGlubyk7CisJaWYgKCFpbm9kZSkgeworCQlnb3RvIG9yaWdfZmxvdzsKKwl9CisJaWYg
-          KHN1c2ZzX2lzX2lub2RlX3N1c19wYXRoKGlub2RlKSkgeworCQlpcHV0KGlub2RlKTsKKwkJcmV0
-          dXJuIDA7CisJfQorCWlwdXQoaW5vZGUpOworb3JpZ19mbG93OgorI2VuZGlmIC8vICNpZmRlZiBD
-          T05GSUdfS1NVX1NVU0ZTX1NVU19QQVRICiAJZGlyZW50ID0gYnVmLT5jdXJyZW50X2RpcjsKIAlp
-          ZiAoX19wdXRfdXNlcihkX2lubywgJmRpcmVudC0+ZF9pbm8pKQogCQlnb3RvIGVmYXVsdDsKQEAg
-          LTI0Miw2ICsyODcsOSBAQAogCWlmICghZi5maWxlKQogCQlyZXR1cm4gLUVCQURGOwogCisjaWZk
-          ZWYgQ09ORklHX0tTVV9TVVNGU19TVVNfUEFUSAorCWJ1Zi5zYiA9IGYuZmlsZS0+Zl9pbm9kZS0+
-          aV9zYjsKKyNlbmRpZiAvLyAjaWZkZWYgQ09ORklHX0tTVV9TVVNGU19TVVNfUEFUSAogCWVycm9y
-          ID0gaXRlcmF0ZV9kaXIoZi5maWxlLCAmYnVmLmN0eCk7CiAJaWYgKGVycm9yID49IDApCiAJCWVy
-          cm9yID0gYnVmLmVycm9yOwpAQCAtMjU5LDYgKzMwNyw5IEBACiBzdHJ1Y3QgZ2V0ZGVudHNfY2Fs
-          bGJhY2s2NCB7CiAJc3RydWN0IGRpcl9jb250ZXh0IGN0eDsKIAlzdHJ1Y3QgbGludXhfZGlyZW50
-          NjQgX191c2VyICogY3VycmVudF9kaXI7CisjaWZkZWYgQ09ORklHX0tTVV9TVVNGU19TVVNfUEFU
-          SAorCXN0cnVjdCBzdXBlcl9ibG9jayAqc2I7CisjZW5kaWYgLy8gI2lmZGVmIENPTkZJR19LU1Vf
-          U1VTRlNfU1VTX1BBVEgKIAlzdHJ1Y3QgbGludXhfZGlyZW50NjQgX191c2VyICogcHJldmlvdXM7
-          CiAJaW50IGNvdW50OwogCWludCBlcnJvcjsKQEAgLTI3Miw2ICszMjMsOSBAQAogCQljb250YWlu
-          ZXJfb2YoY3R4LCBzdHJ1Y3QgZ2V0ZGVudHNfY2FsbGJhY2s2NCwgY3R4KTsKIAlpbnQgcmVjbGVu
-          ID0gQUxJR04ob2Zmc2V0b2Yoc3RydWN0IGxpbnV4X2RpcmVudDY0LCBkX25hbWUpICsgbmFtbGVu
-          ICsgMSwKIAkJc2l6ZW9mKHU2NCkpOworI2lmZGVmIENPTkZJR19LU1VfU1VTRlNfU1VTX1BBVEgK
-          KwlzdHJ1Y3QgaW5vZGUgKmlub2RlOworI2VuZGlmIC8vICNpZmRlZiBDT05GSUdfS1NVX1NVU0ZT
-          X1NVU19QQVRICiAKIAlidWYtPmVycm9yID0gLUVJTlZBTDsJLyogb25seSB1c2VkIGlmIHdlIGZh
-          aWwuLiAqLwogCWlmIChyZWNsZW4gPiBidWYtPmNvdW50KQpAQCAtMjg1LDYgKzMzOSwxOCBAQAog
-          CQlpZiAoX19wdXRfdXNlcihvZmZzZXQsICZkaXJlbnQtPmRfb2ZmKSkKIAkJCWdvdG8gZWZhdWx0
-          OwogCX0KKyNpZmRlZiBDT05GSUdfS1NVX1NVU0ZTX1NVU19QQVRICisJaW5vZGUgPSBpbG9va3Vw
-          KGJ1Zi0+c2IsIGlubyk7CisJaWYgKCFpbm9kZSkgeworCQlnb3RvIG9yaWdfZmxvdzsKKwl9CisJ
-          aWYgKHN1c2ZzX2lzX2lub2RlX3N1c19wYXRoKGlub2RlKSkgeworCQlpcHV0KGlub2RlKTsKKwkJ
-          cmV0dXJuIDA7CisJfQorCWlwdXQoaW5vZGUpOworb3JpZ19mbG93OgorI2VuZGlmIC8vICNpZmRl
-          ZiBDT05GSUdfS1NVX1NVU0ZTX1NVU19QQVRICiAJZGlyZW50ID0gYnVmLT5jdXJyZW50X2RpcjsK
-          IAlpZiAoX19wdXRfdXNlcihpbm8sICZkaXJlbnQtPmRfaW5vKSkKIAkJZ290byBlZmF1bHQ7CkBA
-          IC0zMjcsNiArMzkzLDkgQEAKIAlpZiAoIWYuZmlsZSkKIAkJcmV0dXJuIC1FQkFERjsKIAorI2lm
-          ZGVmIENPTkZJR19LU1VfU1VTRlNfU1VTX1BBVEgKKwlidWYuc2IgPSBmLmZpbGUtPmZfaW5vZGUt
-          Pmlfc2I7CisjZW5kaWYgLy8gI2lmZGVmIENPTkZJR19LU1VfU1VTRlNfU1VTX1BBVEgKIAllcnJv
-          ciA9IGl0ZXJhdGVfZGlyKGYuZmlsZSwgJmJ1Zi5jdHgpOwogCWlmIChlcnJvciA+PSAwKQogCQll
-          cnJvciA9IGJ1Zi5lcnJvcjsKQEAgLTM1Myw2ICs0MjIsOSBAQAogc3RydWN0IGNvbXBhdF9yZWFk
-          ZGlyX2NhbGxiYWNrIHsKIAlzdHJ1Y3QgZGlyX2NvbnRleHQgY3R4OwogCXN0cnVjdCBjb21wYXRf
-          b2xkX2xpbnV4X2RpcmVudCBfX3VzZXIgKmRpcmVudDsKKyNpZmRlZiBDT05GSUdfS1NVX1NVU0ZT
-          X1NVU19QQVRICisJc3RydWN0IHN1cGVyX2Jsb2NrICpzYjsKKyNlbmRpZiAvLyAjaWZkZWYgQ09O
-          RklHX0tTVV9TVVNGU19TVVNfUEFUSAogCWludCByZXN1bHQ7CiB9OwogCkBAIC0zNjQsNiArNDM2
-          LDkgQEAKIAkJY29udGFpbmVyX29mKGN0eCwgc3RydWN0IGNvbXBhdF9yZWFkZGlyX2NhbGxiYWNr
-          LCBjdHgpOwogCXN0cnVjdCBjb21wYXRfb2xkX2xpbnV4X2RpcmVudCBfX3VzZXIgKmRpcmVudDsK
-          IAljb21wYXRfdWxvbmdfdCBkX2lubzsKKyNpZmRlZiBDT05GSUdfS1NVX1NVU0ZTX1NVU19QQVRI
-          CisJc3RydWN0IGlub2RlICppbm9kZTsKKyNlbmRpZiAvLyAjaWZkZWYgQ09ORklHX0tTVV9TVVNG
-          U19TVVNfUEFUSAogCiAJaWYgKGJ1Zi0+cmVzdWx0KQogCQlyZXR1cm4gLUVJTlZBTDsKQEAgLTM3
-          Miw2ICs0NDcsMTggQEAKIAkJYnVmLT5yZXN1bHQgPSAtRU9WRVJGTE9XOwogCQlyZXR1cm4gLUVP
-          VkVSRkxPVzsKIAl9CisjaWZkZWYgQ09ORklHX0tTVV9TVVNGU19TVVNfUEFUSAorCWlub2RlID0g
-          aWxvb2t1cChidWYtPnNiLCBpbm8pOworCWlmICghaW5vZGUpIHsKKwkJZ290byBvcmlnX2Zsb3c7
-          CisJfQorCWlmIChzdXNmc19pc19pbm9kZV9zdXNfcGF0aChpbm9kZSkpIHsKKwkJaXB1dChpbm9k
-          ZSk7CisJCXJldHVybiAwOworCX0KKwlpcHV0KGlub2RlKTsKK29yaWdfZmxvdzoKKyNlbmRpZiAv
-          LyAjaWZkZWYgQ09ORklHX0tTVV9TVVNGU19TVVNfUEFUSAogCWJ1Zi0+cmVzdWx0Kys7CiAJZGly
-          ZW50ID0gYnVmLT5kaXJlbnQ7CiAJaWYgKCFhY2Nlc3Nfb2soVkVSSUZZX1dSSVRFLCBkaXJlbnQs
-          CkBAIC00MDMsNiArNDkwLDkgQEAKIAlpZiAoIWYuZmlsZSkKIAkJcmV0dXJuIC1FQkFERjsKIAor
-          I2lmZGVmIENPTkZJR19LU1VfU1VTRlNfU1VTX1BBVEgKKwlidWYuc2IgPSBmLmZpbGUtPmZfaW5v
-          ZGUtPmlfc2I7CisjZW5kaWYgLy8gI2lmZGVmIENPTkZJR19LU1VfU1VTRlNfU1VTX1BBVEgKIAll
-          cnJvciA9IGl0ZXJhdGVfZGlyKGYuZmlsZSwgJmJ1Zi5jdHgpOwogCWlmIChidWYucmVzdWx0KQog
-          CQllcnJvciA9IGJ1Zi5yZXN1bHQ7CkBAIC00MjEsNiArNTExLDkgQEAKIHN0cnVjdCBjb21wYXRf
-          Z2V0ZGVudHNfY2FsbGJhY2sgewogCXN0cnVjdCBkaXJfY29udGV4dCBjdHg7CiAJc3RydWN0IGNv
-          bXBhdF9saW51eF9kaXJlbnQgX191c2VyICpjdXJyZW50X2RpcjsKKyNpZmRlZiBDT05GSUdfS1NV
-          X1NVU0ZTX1NVU19QQVRICisJc3RydWN0IHN1cGVyX2Jsb2NrICpzYjsKKyNlbmRpZiAvLyAjaWZk
-          ZWYgQ09ORklHX0tTVV9TVVNGU19TVVNfUEFUSAogCXN0cnVjdCBjb21wYXRfbGludXhfZGlyZW50
-          IF9fdXNlciAqcHJldmlvdXM7CiAJaW50IGNvdW50OwogCWludCBlcnJvcjsKQEAgLTQzNSw2ICs1
-          MjgsOSBAQAogCWNvbXBhdF91bG9uZ190IGRfaW5vOwogCWludCByZWNsZW4gPSBBTElHTihvZmZz
-          ZXRvZihzdHJ1Y3QgY29tcGF0X2xpbnV4X2RpcmVudCwgZF9uYW1lKSArCiAJCW5hbWxlbiArIDIs
-          IHNpemVvZihjb21wYXRfbG9uZ190KSk7CisjaWZkZWYgQ09ORklHX0tTVV9TVVNGU19TVVNfUEFU
-          SAorCXN0cnVjdCBpbm9kZSAqaW5vZGU7CisjZW5kaWYgLy8gI2lmZGVmIENPTkZJR19LU1VfU1VT
-          RlNfU1VTX1BBVEgKIAogCWJ1Zi0+ZXJyb3IgPSAtRUlOVkFMOwkvKiBvbmx5IHVzZWQgaWYgd2Ug
-          ZmFpbC4uICovCiAJaWYgKHJlY2xlbiA+IGJ1Zi0+Y291bnQpCkBAIC00NTEsNiArNTQ3LDE4IEBA
-          CiAJCWlmIChfX3B1dF91c2VyKG9mZnNldCwgJmRpcmVudC0+ZF9vZmYpKQogCQkJZ290byBlZmF1
-          bHQ7CiAJfQorI2lmZGVmIENPTkZJR19LU1VfU1VTRlNfU1VTX1BBVEgKKwlpbm9kZSA9IGlsb29r
-          dXAoYnVmLT5zYiwgaW5vKTsKKwlpZiAoIWlub2RlKSB7CisJCWdvdG8gb3JpZ19mbG93OworCX0K
-          KwlpZiAoc3VzZnNfaXNfaW5vZGVfc3VzX3BhdGgoaW5vZGUpKSB7CisJCWlwdXQoaW5vZGUpOwor
-          CQlyZXR1cm4gMDsKKwl9CisJaXB1dChpbm9kZSk7CitvcmlnX2Zsb3c6CisjZW5kaWYgLy8gI2lm
-          ZGVmIENPTkZJR19LU1VfU1VTRlNfU1VTX1BBVEgKIAlkaXJlbnQgPSBidWYtPmN1cnJlbnRfZGly
-          OwogCWlmIChfX3B1dF91c2VyKGRfaW5vLCAmZGlyZW50LT5kX2lubykpCiAJCWdvdG8gZWZhdWx0
-          OwpAQCAtNDkxLDYgKzU5OSw5IEBACiAJaWYgKCFmLmZpbGUpCiAJCXJldHVybiAtRUJBREY7CiAK
-          KyNpZmRlZiBDT05GSUdfS1NVX1NVU0ZTX1NVU19QQVRICisJYnVmLnNiID0gZi5maWxlLT5mX2lu
-          b2RlLT5pX3NiOworI2VuZGlmIC8vICNpZmRlZiBDT05GSUdfS1NVX1NVU0ZTX1NVU19QQVRICiAJ
-          ZXJyb3IgPSBpdGVyYXRlX2RpcihmLmZpbGUsICZidWYuY3R4KTsKIAlpZiAoZXJyb3IgPj0gMCkK
-          IAkJZXJyb3IgPSBidWYuZXJyb3I7Cg==
-          B64
-          echo "79cd8c3939a010fb31019f489dad2c648c7e3d37c70b0a5b463319c066ba6fec  /tmp/a70q-readdir.patch" | sha256sum -c -
-          patch -p1 --no-backup-if-mismatch < /tmp/a70q-readdir.patch
 
           python3 - <<'PY'
           #!/usr/bin/env python3
@@ -476,9 +350,9 @@ jobs:
           print("[fix-susfs] a70q SUSFS fixes applied")
           PY
 
-          # Hunk include fs/namespace.c memang tidak cocok dan sudah ditangani
-          # oleh fixer; reject lain berarti patch perlu di-port lagi.
-          rm -f fs/namespace.c.rej fs/readdir.c.rej
+          # Hunk include fs/namespace.c sudah ditangani fixer; reject lain
+          # berarti patch perlu di-port lagi.
+          rm -f fs/namespace.c.rej
           mapfile -t rejects < <(find . -name '*.rej' -not -path './.git/*' -not -path './KernelSU/*')
           if [ "${#rejects[@]}" -gt 0 ]; then
             printf 'Reject tak tertangani:\n%s\n' "${rejects[@]}"
@@ -513,7 +387,7 @@ jobs:
           export CLANG_TRIPLE=aarch64-linux-gnu-
           export KCFLAGS="-Wno-error"
 
-          make ARCH=arm64 CC="$REAL_CC" CROSS_COMPILE="$CROSS_COMPILE" \
+          make O=out ARCH=arm64 CC="$REAL_CC" CROSS_COMPILE="$CROSS_COMPILE" \
             CLANG_TRIPLE="$CLANG_TRIPLE" "${{ inputs.defconfig }}"
 
           for opt in \
@@ -531,34 +405,68 @@ jobs:
             CPU_FREQ_GOV_SCHEDUTIL \
             TCP_CONG_WESTWOOD TCP_CONG_BBR TCP_CONG_CUBIC \
             NET_SCH_FQ NET_SCH_FQ_CODEL; do
-            scripts/config --file .config -e "$opt"
+            scripts/config --file out/.config -e "$opt"
           done
-          scripts/config --file .config --set-str DEFAULT_TCP_CONG westwood
-          # Vendor module A70 tidak ditandatangani dengan key kernel ini.
-          scripts/config --file .config -d MODULE_SIG_FORCE
+
+          # Vendor module crDroid tidak ditandatangani dengan key kernel ini.
+          scripts/config --file out/.config -d MODULE_SIG_FORCE
+          # Pilih default TCP westwood lewat choice Kconfig.
+          scripts/config --file out/.config -d DEFAULT_BIC
+          scripts/config --file out/.config -e DEFAULT_WESTWOOD
+          scripts/config --file out/.config --set-str DEFAULT_TCP_CONG westwood
 
           if [ -n "$EXTRA_CONFIGS" ]; then
             for opt in $EXTRA_CONFIGS; do
-              scripts/config --file .config -e "$opt"
+              scripts/config --file out/.config -e "$opt"
             done
           fi
 
-          make ARCH=arm64 CC="$REAL_CC" CROSS_COMPILE="$CROSS_COMPILE" \
+          make O=out ARCH=arm64 CC="$REAL_CC" CROSS_COMPILE="$CROSS_COMPILE" \
             CLANG_TRIPLE="$CLANG_TRIPLE" olddefconfig
 
-          for sym in KSU KSU_SUSFS TCP_CONG_WESTWOOD TCP_CONG_BBR NET_SCH_FQ; do
-            grep -q "^CONFIG_${sym}=y" .config || {
+          for sym in KSU KSU_SUSFS OVERLAY_FS \
+                     CPU_FREQ_GOV_INTERACTIVE \
+                     TCP_CONG_WESTWOOD TCP_CONG_BBR NET_SCH_FQ \
+                     DEFAULT_WESTWOOD; do
+            grep -q "^CONFIG_${sym}=y" out/.config || {
               echo "::error::CONFIG_$sym tidak aktif"
               exit 1
             }
           done
-          grep -q '^CONFIG_DEFAULT_TCP_CONG="westwood"' .config || {
+          grep -q '^CONFIG_DEFAULT_TCP_CONG="westwood"' out/.config || {
             echo "::error::default TCP congestion bukan westwood"
             exit 1
           }
+          ! grep -q '^CONFIG_MODULE_SIG_FORCE=y' out/.config || {
+            echo "::error::MODULE_SIG_FORCE masih aktif"
+            exit 1
+          }
 
-          grep -E '^CONFIG_(KSU|KSU_SUSFS|CPU_FREQ_GOV_|TCP_CONG_WESTWOOD|TCP_CONG_BBR|DEFAULT_TCP_CONG|NET_SCH_FQ)' \
-            .config | tee config-summary.txt
+          grep -E '^CONFIG_(KSU|KSU_SUSFS|CPU_FREQ_GOV_|TCP_CONG_WESTWOOD|TCP_CONG_BBR|DEFAULT_TCP_CONG|NET_SCH_FQ|OVERLAY_FS)' \
+            out/.config | tee config-summary.txt
+
+      - name: Prebuild SELinux generated headers
+        run: |
+          set -euo pipefail
+          cd kernel
+
+          export PATH="$TOOLCHAINS/gcc/bin:$TOOLCHAINS/clang/bin:$PATH"
+          export REAL_CC="$TOOLCHAINS/clang/bin/clang"
+          export CROSS_COMPILE="$TOOLCHAINS/gcc/bin/aarch64-linux-android-"
+          export CLANG_TRIPLE=aarch64-linux-gnu-
+
+          # BakaSU menyertakan header SELinux dan generated/compile.h; kedua
+          # header harus sudah dibuat sebelum drivers/kernelsu dikompilasi.
+          make -j"$(nproc)" O=out ARCH=arm64 \
+            CC="$REAL_CC" REAL_CC="$REAL_CC" \
+            CROSS_COMPILE="$CROSS_COMPILE" CLANG_TRIPLE="$CLANG_TRIPLE" \
+            KCFLAGS="-Wno-error" security/selinux/ 2>&1 | tee build.log
+          make -j"$(nproc)" O=out ARCH=arm64 \
+            CC="$REAL_CC" REAL_CC="$REAL_CC" \
+            CROSS_COMPILE="$CROSS_COMPILE" CLANG_TRIPLE="$CLANG_TRIPLE" \
+            KCFLAGS="-Wno-error" init/version.o 2>&1 | tee -a build.log
+          test -f out/security/selinux/flask.h
+          test -f out/include/generated/compile.h
 
       - name: Build kernel
         run: |
@@ -567,42 +475,43 @@ jobs:
 
           export PATH="$TOOLCHAINS/gcc/bin:$TOOLCHAINS/clang/bin:$PATH"
           export REAL_CC="$TOOLCHAINS/clang/bin/clang"
-          export CC="$REAL_CC"
           export CROSS_COMPILE="$TOOLCHAINS/gcc/bin/aarch64-linux-android-"
           export CLANG_TRIPLE=aarch64-linux-gnu-
-          export LD="$TOOLCHAINS/gcc/bin/aarch64-linux-android-ld"
-          export AR="$TOOLCHAINS/gcc/bin/aarch64-linux-android-ar"
-          export NM="$TOOLCHAINS/gcc/bin/aarch64-linux-android-nm"
-          export OBJCOPY="$TOOLCHAINS/gcc/bin/aarch64-linux-android-objcopy"
-          export OBJDUMP="$TOOLCHAINS/gcc/bin/aarch64-linux-android-objdump"
-          export STRIP="$TOOLCHAINS/gcc/bin/aarch64-linux-android-strip"
           export KCFLAGS="-Wno-error"
 
           set -o pipefail
-          # Samsung's top Makefile sets CC=$(REAL_CC), so pass CC on the make
-          # command line as well; exported CC alone is overridden by the makefile.
-          make -j"$(nproc)" ARCH=arm64 \
-            CC="$REAL_CC" \
-            CROSS_COMPILE="$CROSS_COMPILE" \
-            CLANG_TRIPLE="$CLANG_TRIPLE" \
-            LD="$LD" AR="$AR" NM="$NM" \
-            OBJCOPY="$OBJCOPY" OBJDUMP="$OBJDUMP" STRIP="$STRIP" \
-            KCFLAGS="$KCFLAGS" \
-            Image.gz-dtb 2>&1 | tee build.log
-          test -f arch/arm64/boot/Image.gz-dtb
+          # crDroid build_kernel.sh memakai O=out, DTC_EXT, dan overlay DTBO.
+          make -j"$(nproc)" O=out ARCH=arm64 \
+            CC="$REAL_CC" REAL_CC="$REAL_CC" \
+            CROSS_COMPILE="$CROSS_COMPILE" CLANG_TRIPLE="$CLANG_TRIPLE" \
+            CONFIG_BUILD_ARM64_DT_OVERLAY=y DTC_EXT="$PWD/tools/dtc" \
+            KCFLAGS="$KCFLAGS" Image.gz-dtb 2>&1 | tee -a build.log
+          test -f out/arch/arm64/boot/Image.gz-dtb
 
-      - name: Package AnyKernel3
+      - name: Package with AnyKernel3
         run: |
           set -euo pipefail
-          cd kernel
+          cd "$GITHUB_WORKSPACE"
 
-          cp -f arch/arm64/boot/Image.gz-dtb AnyKernel3/Image.gz-dtb
-          ZIP="a70q-BakaSU-SUSFS-$(date -u +%Y%m%d)-${GITHUB_RUN_NUMBER}.zip"
-          (cd AnyKernel3 && zip -r9 "../$ZIP" . -x "*.zip" -x ".git/*")
+          git clone --depth 1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
+          sed -i \
+            -e 's|^kernel.string=.*|kernel.string=BakaSU + SUSFS (a70q, crDroid 15)|' \
+            -e 's|^device.name1=.*|device.name1=a70q|' \
+            -e 's|^device.name2=.*|device.name2=|' \
+            -e 's|^device.name3=.*|device.name3=|' \
+            -e 's|^device.name4=.*|device.name4=|' \
+            -e 's|^device.name5=.*|device.name5=|' \
+            -e 's|^supported.versions=.*|supported.versions=15|' \
+            -e 's|^BLOCK=.*|BLOCK=/dev/block/bootdevice/by-name/boot;|' \
+            AnyKernel3/anykernel.sh
+
+          cp kernel/out/arch/arm64/boot/Image.gz-dtb AnyKernel3/Image.gz-dtb
+          ZIP="a70q-crDroid15-BakaSU-SUSFS-$(date -u +%Y%m%d)-${GITHUB_RUN_NUMBER}.zip"
+          (cd AnyKernel3 && zip -r9 "../kernel/$ZIP" . -x "*.zip" -x ".git/*")
           echo "ZIP_NAME=$ZIP" >> "$GITHUB_ENV"
           echo "TAG_NAME=${ZIP%.zip}" >> "$GITHUB_ENV"
-          ls -lh "$ZIP"
-          unzip -l "$ZIP" | head -25
+          ls -lh "kernel/$ZIP"
+          unzip -l "kernel/$ZIP" | head -25
 
       - name: Upload flashable zip
         if: success()
@@ -612,7 +521,7 @@ jobs:
           path: |
             kernel/${{ env.ZIP_NAME }}
             kernel/build.log
-            kernel/.config
+            kernel/out/.config
             kernel/config-summary.txt
           if-no-files-found: error
 
@@ -623,8 +532,7 @@ jobs:
           name: build-logs-${{ github.run_number }}
           path: |
             kernel/build.log
-            kernel/.config
-            /tmp/susfs.patch
+            kernel/out/.config
             /tmp/susfs-hooks.log
           if-no-files-found: warn
 
