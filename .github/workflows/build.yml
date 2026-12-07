@@ -420,6 +420,36 @@ jobs:
                   )
           write(p, s)
 
+          # Build fixes for this 4.14.183 Samsung tree (uncovered by the first CI run).
+          # 1) fs/notify/fdinfo.c: a label directly before a declaration is invalid C.
+          p = "fs/notify/fdinfo.c"
+          s = read(p)
+          s = s.replace(
+              "orig_flow:\n#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n",
+              "orig_flow:\n\t\t;\n#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n",
+              1,
+          )
+          write(p, s)
+
+          # 2) cpufreq_interactive.c: 4.14's struct cpufreq_governor has no
+          #    max_transition_latency field.  (interactivex is not enabled because its
+          #    source still uses pre-4.14 cpufreq/global_attr APIs.)
+          p = "drivers/cpufreq/cpufreq_interactive.c"
+          s = read(p)
+          s = "".join(line for line in s.splitlines(True)
+                      if ".max_transition_latency" not in line)
+          write(p, s)
+
+          # 3) mdss_pll_trace.h includes itself as "./mdss_pll_trace.h" from
+          #    include/trace/define_trace.h; use the path relative to include/trace.
+          p = "drivers/clk/qcom/mdss/mdss_pll_trace.h"
+          s = read(p).replace(
+              "#define TRACE_INCLUDE_PATH .\n",
+              "#define TRACE_INCLUDE_PATH ../../drivers/clk/qcom/mdss\n",
+              1,
+          )
+          write(p, s)
+
           # BakaSU's SELinux hiding needs these file-local symbols to be visible.
           edits = [
               ("security/selinux/selinuxfs.c", "static ssize_t (*write_op[])", "ssize_t (*write_op[])"),
@@ -493,7 +523,7 @@ jobs:
             CPU_FREQ_GOV_PERFORMANCE CPU_FREQ_GOV_POWERSAVE \
             CPU_FREQ_GOV_USERSPACE CPU_FREQ_GOV_ONDEMAND \
             CPU_FREQ_GOV_CONSERVATIVE CPU_FREQ_GOV_INTERACTIVE \
-            CPU_FREQ_GOV_INTERACTIVEX CPU_FREQ_GOV_SCHEDUTIL \
+            CPU_FREQ_GOV_SCHEDUTIL \
             TCP_CONG_WESTWOOD TCP_CONG_BBR TCP_CONG_CUBIC \
             NET_SCH_FQ NET_SCH_FQ_CODEL; do
             scripts/config --file .config -e "$opt"
