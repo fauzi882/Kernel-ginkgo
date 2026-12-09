@@ -21,17 +21,25 @@ name: Build Ginkgo (Flop + BakaSU + SuSFS + BBRv3 + SchedHorizon)
 #     mudah patah saat upstream berubah.
 #   - BBRv3 dan SchedHorizon diambil dari repo lain dengan commit yang
 #     dipin (reproducible) lalu diadaptasi ke tree Flop 4.14.
+#   - SchedHorizon tetap di-compile; default governor schedutil agar boot
+#     pertama aman. Set schedhorizon_default=true kalau ingin langsung default.
+#   - JANGAN flash Dm-Verity/disable-verity setelah zip kernel ini. AnyKernel3
+#     sudah mem-patch cmdline/fstab yang diperlukan; Dm-Verity bisa bikin
+#     /data FBE gagal mount dan bootloop.
+#   - security_hard=false secara default; opsi Yama/SafeSetID/LoadPin/Lockdown/
+#     DMESG restrict/SSBD bisa mengganggu kompatibilitas ROM.
 
 on:
   workflow_dispatch:
     inputs:
       ksu_variant:
-        description: "Varian SU: bakasu (BakaSU in-tree) / next (KernelSU-Next) / xxksu (XXKSU)"
+        description: "Varian SU: bakasu (BakaSU in-tree) / next (KernelSU-Next) / xxksu (XXKSU) / none (vanilla, untuk tes boot)"
         type: choice
         options:
           - bakasu
           - next
           - xxksu
+          - none
         default: bakasu
       nethunter:
         description: "Tambah config NetHunter (WiFi USB, BT, CAN, HID gadget, SYSVIPC)"
@@ -54,13 +62,21 @@ on:
         type: boolean
         default: true
       schedhorizon:
-        description: "CPU governor SchedHorizon (butuh tuning=true)"
+        description: "Compile CPU governor SchedHorizon (butuh tuning=true)"
         type: boolean
         default: true
+      schedhorizon_default:
+        description: "Jadikan SchedHorizon governor default (false = schedutil, lebih aman untuk boot pertama)"
+        type: boolean
+        default: false
       security:
-        description: "Hardening keamanan tambahan (SELinux, KPTI, SSBD, dll)"
+        description: "Hardening keamanan inti (SELinux, KPTI, stack protector, dll)"
         type: boolean
         default: true
+      security_hard:
+        description: "Hardening agresif: Yama/SafeSetID/LoadPin/Lockdown/DMESG restrict/SSBD (bisa mengganggu kompatibilitas)"
+        type: boolean
+        default: false
       flop_branch:
         description: "Branch repo Flop"
         type: string
@@ -79,7 +95,9 @@ jobs:
       TUNE: ${{ inputs.tuning }}
       BBR3: ${{ inputs.bbr3 }}
       SCHEDHORIZON: ${{ inputs.schedhorizon }}
+      SCHEDHORIZON_DEFAULT: ${{ inputs.schedhorizon_default }}
       SEC: ${{ inputs.security }}
+      SECURITY_HARD: ${{ inputs.security_hard }}
       FLOP_BRANCH: ${{ inputs.flop_branch }}
 
       # Commit yang dipin agar build reproducible.
@@ -509,6 +527,11 @@ jobs:
           if old not in text:
               raise SystemExit("schedhorizon: sched_irq_work_queue tidak ditemukan")
           text = text.replace(old, 'irq_work_queue(&sg_policy->irq_work);', 1)
+
+          # Jangan panic saat window WALT reset (mis. CPU hotplug saat boot).
+          old = '\tBUG_ON(curr_ws < last_ws);\n'
+          if old in text:
+              text = text.replace(old, '\t/* window WALT bisa reset; jangan BUG_ON */\n', 1)
           src.write_text(text)
 
           # ------------------------------------------------------------------
@@ -748,12 +771,19 @@ jobs:
           case "$VARIANT" in
             bakasu)
               KSU_FRAG=sukisu.config
+              SUSFS_FRAG=susfs-add.config
               ;;
             next)
               KSU_FRAG=ksu.config
+              SUSFS_FRAG=susfs-add.config
               ;;
             xxksu)
               KSU_FRAG=xxksu.config
+              SUSFS_FRAG=susfs-add.config
+              ;;
+            none)
+              KSU_FRAG=""
+              SUSFS_FRAG=""
               ;;
             *)
               echo "::error::Varian KSU tidak dikenal: $VARIANT"
@@ -761,7 +791,7 @@ jobs:
               ;;
           esac
 
-          if [ ! -f "$C/$KSU_FRAG" ]; then
+          if [ -n "$KSU_FRAG" ] && [ ! -f "$C/$KSU_FRAG" ]; then
             echo "::error::Fragment $C/$KSU_FRAG tidak ditemukan"
             exit 1
           fi
@@ -839,13 +869,8 @@ jobs:
           CONFIG_SECURITY_SELINUX_AVC_STATS=y
           CONFIG_SECURITY_SELINUX_CHECKREQPROT_VALUE=0
           CONFIG_SECURITY_SELINUX_SIDTAB_HASH_BITS=9
-          # CONFIG_SECURITY_SELINUX_BOOTPARAM is not set
+          CONFIG_SECURITY_SELINUX_BOOTPARAM=y
           # CONFIG_SECURITY_SELINUX_DISABLE is not set
-          CONFIG_SECURITY_DMESG_RESTRICT=y
-          CONFIG_SECURITY_YAMA=y
-          CONFIG_SECURITY_SAFESETID=y
-          CONFIG_SECURITY_LOADPIN=y
-          CONFIG_SECURITY_LOCKDOWN_LSM=y
           CONFIG_HARDENED_USERCOPY=y
           CONFIG_CC_STACKPROTECTOR=y
           CONFIG_CC_STACKPROTECTOR_STRONG=y
@@ -856,13 +881,23 @@ jobs:
           CONFIG_STRICT_MODULE_RWX=y
           CONFIG_ARM64_SW_TTBR0_PAN=y
           CONFIG_UNMAP_KERNEL_AT_EL0=y
-          CONFIG_ARM64_SSBD=y
           CONFIG_HARDEN_BRANCH_PREDICTOR=y
           CONFIG_SLAB_FREELIST_RANDOM=y
           CONFIG_SLAB_FREELIST_HARDENED=y
           CONFIG_INIT_ON_ALLOC_DEFAULT_ON=y
           CONFIG_INIT_STACK_ALL_ZERO=y
           EOF
+
+            if [ "$SECURITY_HARD" = "true" ]; then
+              cat >> "$C/security.config" <<'EOF'
+          CONFIG_SECURITY_DMESG_RESTRICT=y
+          CONFIG_SECURITY_YAMA=y
+          CONFIG_SECURITY_SAFESETID=y
+          CONFIG_SECURITY_LOADPIN=y
+          CONFIG_SECURITY_LOCKDOWN_LSM=y
+          CONFIG_ARM64_SSBD=y
+          EOF
+            fi
           fi
 
           # ----------------------------------------------------------------
@@ -893,6 +928,11 @@ jobs:
             if [ "$SCHEDHORIZON" = "true" ]; then
               cat >> "$C/tuning.config" <<'EOF'
           CONFIG_CPU_FREQ_GOV_SCHEDHORIZON=y
+          EOF
+            fi
+
+            if [ "$SCHEDHORIZON" = "true" ] && [ "$SCHEDHORIZON_DEFAULT" = "true" ]; then
+              cat >> "$C/tuning.config" <<'EOF'
           CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDHORIZON=y
           EOF
             else
@@ -970,16 +1010,15 @@ jobs:
           # ----------------------------------------------------------------
           # Localversion
           # ----------------------------------------------------------------
-          LV="-Floppy-${VARIANT}-SUSFS"
-          [ "$BBR3" = "true" ] && LV="${LV}-BBR3"
-          [ "$SCHEDHORIZON" = "true" ] && LV="${LV}-SH"
-          [ "$NH" = "true" ] && LV="${LV}-NH"
+          # Samakan dengan base Flop agar vermagic vendor module ROM cocok.
+          # Fitur build tetap terlihat di nama zip dan kernel-release.txt.
+          LV="-Floppy"
           cat > "$C/localversion.config" <<EOF
           CONFIG_LOCALVERSION="$LV"
           CONFIG_LOCALVERSION_AUTO=n
           EOF
 
-          FRAGS="$KSU_FRAG susfs-add.config a15.config"
+          FRAGS="$KSU_FRAG $SUSFS_FRAG a15.config"
           [ "$SEC" = "true" ] && FRAGS="$FRAGS security.config"
           [ "$TUNE" = "true" ] && FRAGS="$FRAGS tuning.config iosched.config"
           [ "$NH" = "true" ] && FRAGS="$FRAGS nh-add.config"
@@ -1050,21 +1089,23 @@ jobs:
             fi
           }
 
-          check_y CONFIG_KSU
-          check_y CONFIG_KSU_SUSFS
-          case "$VARIANT" in
-            bakasu)
-              check_y CONFIG_KSU_SUKI
-              check_y CONFIG_KSU_MANUAL_HOOK
-              ;;
-            next)
-              check_y CONFIG_KSU_NEXT
-              check_y CONFIG_KSU_MANUAL_HOOK
-              ;;
-            xxksu)
-              check_y CONFIG_KSU_XXKSU
-              ;;
-          esac
+          if [ "$VARIANT" != "none" ]; then
+            check_y CONFIG_KSU
+            check_y CONFIG_KSU_SUSFS
+            case "$VARIANT" in
+              bakasu)
+                check_y CONFIG_KSU_SUKI
+                check_y CONFIG_KSU_MANUAL_HOOK
+                ;;
+              next)
+                check_y CONFIG_KSU_NEXT
+                check_y CONFIG_KSU_MANUAL_HOOK
+                ;;
+              xxksu)
+                check_y CONFIG_KSU_XXKSU
+                ;;
+            esac
+          fi
 
           if [ "$TUNE" = "true" ]; then
             if [ "$BBR3" = "true" ]; then
@@ -1073,7 +1114,13 @@ jobs:
             fi
             if [ "$SCHEDHORIZON" = "true" ]; then
               check_y CONFIG_CPU_FREQ_GOV_SCHEDHORIZON
-              check_y CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDHORIZON
+              if [ "$SCHEDHORIZON_DEFAULT" = "true" ]; then
+                check_y CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDHORIZON
+              else
+                check_y CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL
+              fi
+            else
+              check_y CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL
             fi
             check_y CONFIG_IOSCHED_ZEN
             check_y CONFIG_DEFAULT_ZEN
@@ -1086,11 +1133,14 @@ jobs:
 
           if [ "$SEC" = "true" ]; then
             check_y CONFIG_SECURITY_SELINUX
-            check_y CONFIG_SECURITY_DMESG_RESTRICT
+            check_y CONFIG_SECURITY_SELINUX_BOOTPARAM
             check_y CONFIG_HARDENED_USERCOPY
             check_y CONFIG_CC_STACKPROTECTOR_STRONG
-            check_y CONFIG_ARM64_SSBD
             check_y CONFIG_UNMAP_KERNEL_AT_EL0
+            if [ "$SECURITY_HARD" = "true" ]; then
+              check_y CONFIG_SECURITY_DMESG_RESTRICT
+              check_y CONFIG_ARM64_SSBD
+            fi
           fi
 
           check_y CONFIG_ANDROID_BINDERFS
@@ -1217,10 +1267,46 @@ jobs:
           cp "$DTBO" ak3/dtbo.img
           cp "$DTB" ak3/dtb
 
+          cat > ak3/README-FIRST.txt <<'EOF'
+          PENTING - BACA SEBELUM FLASH
+          ============================
+          1. Flash HANYA zip kernel ini.
+          2. JANGAN flash Dm-Verity / disable-verity / disable-forceencrypt
+             setelah zip ini. AnyKernel3 di zip ini sudah mem-patch cmdline
+             dan fstab yang diperlukan untuk ROM.
+          3. Jika sudah terlanjur flash Dm-Verity lalu bootloop:
+             - dirty flash ROM yang sama (tanpa wipe data), atau
+             - restore partisi boot + vendor dari backup,
+             lalu flash zip kernel ini saja.
+          4. Jika masih bootloop:
+             - build ulang dengan schedhorizon_default=false (default),
+               security=false, nethunter=false, atau ksu_variant=none
+               untuk isolasi.
+             - dari recovery, ambil /sys/fs/pstore/console-ramoops
+               atau /proc/last_kmsg dan kirimkan.
+          EOF
+
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("ak3/anykernel.sh")
+          if p.exists():
+              text = p.read_text()
+              marker = "# boot install\n"
+              warning = ('ui_print " ";\n'
+                         'ui_print "PENTING: jangan flash Dm-Verity/disable-verity '
+                         'setelah kernel ini!";\n')
+              if marker in text and "jangan flash Dm-Verity" not in text:
+                  text = text.replace(marker, marker + warning, 1)
+                  p.write_text(text)
+                  print("anykernel.sh: warning Dm-Verity ditambahkan")
+          PY
+
           FEATURES=""
           [ "$BBR3" = "true" ] && FEATURES="${FEATURES}-BBRv3"
           [ "$SCHEDHORIZON" = "true" ] && FEATURES="${FEATURES}-SchedHorizon"
-          ZIP="Ginkgo-Floppy-${VARIANT}-SUSFS${FEATURES}-$(date +%Y%m%d-%H%M).zip"
+          SUFFIX=""
+          [ "$VARIANT" != "none" ] && SUFFIX="-SUSFS"
+          ZIP="Ginkgo-Floppy-${VARIANT}${SUFFIX}${FEATURES}-$(date +%Y%m%d-%H%M).zip"
 
           (cd ak3 && zip -r9 "../$ZIP" . -x '.git*' '*placeholder')
           echo "ZIP=$ZIP" >> "$GITHUB_ENV"
@@ -1230,14 +1316,19 @@ jobs:
             echo "- Device: Redmi Note 8 (ginkgo)"
             echo "- ROM target: EvolutionX Android 15 (non-GKI 4.14)"
             echo "- Varian SU: $VARIANT"
-            echo "- SUSFS: in-tree v2.4"
+            echo "- SUSFS: $([ "$VARIANT" != "none" ] && echo 'in-tree v2.4' || echo 'nonaktif')"
             echo "- BBRv3: $BBR3"
-            echo "- SchedHorizon: $SCHEDHORIZON"
+            echo "- SchedHorizon compiled: $SCHEDHORIZON"
+            echo "- SchedHorizon default: $SCHEDHORIZON_DEFAULT"
             echo "- I/O scheduler: zen (legacy) + mq-deadline (blk-mq) + varian lain"
             echo "- NetHunter: $NH"
-            echo "- Security: $SEC"
+            echo "- Security core: $SEC"
+            echo "- Security hard: $SECURITY_HARD"
             echo "- Localversion: $KERNEL_LOCALVERSION"
             echo "- Zip: $ZIP"
+            echo ""
+            echo "> PENTING: jangan flash Dm-Verity/disable-verity setelah kernel ini."
+            echo "> Jika sudah, dirty flash ROM lalu flash kernel ini saja."
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
           {
@@ -1245,14 +1336,17 @@ jobs:
             echo "Flop branch: $FLOP_BRANCH"
             echo "Flop commit: $(git -C kernel rev-parse HEAD)"
             echo "Kernel: $(cat kernel/out/include/config/kernel.release 2>/dev/null || true)"
-            echo "SUSFS: in-tree v2.4"
+            echo "SUSFS: $([ "$VARIANT" != "none" ] && echo 'in-tree v2.4' || echo 'nonaktif')"
             echo "BBRv3: $BBR3"
-            echo "SchedHorizon: $SCHEDHORIZON"
+            echo "SchedHorizon compiled: $SCHEDHORIZON"
+            echo "SchedHorizon default: $SCHEDHORIZON_DEFAULT"
             echo "I/O scheduler: zen + mq-deadline + bfq/kyber/maple/fiops/sio/anxiety"
             echo "NetHunter: $NH"
-            echo "Security: $SEC"
+            echo "Security core: $SEC"
+            echo "Security hard: $SECURITY_HARD"
             echo "Localversion: $KERNEL_LOCALVERSION"
             echo "Zip: $ZIP"
+            echo "PENTING: jangan flash Dm-Verity/disable-verity setelah kernel ini."
           } > kernel-release.txt
 
       - name: Upload zip kernel
