@@ -987,7 +987,7 @@ jobs:
 
           echo "Fragment dipakai: $FRAGS"
           echo "FRAGS=$FRAGS" >> "$GITHUB_ENV"
-          echo "LOCALVERSION=$LV" >> "$GITHUB_ENV"
+          echo "KERNEL_LOCALVERSION=$LV" >> "$GITHUB_ENV"
 
       - name: Port driver Realtek custom dari ikteach
         if: env.NH == 'true' && env.WIFI != 'none'
@@ -1122,6 +1122,9 @@ jobs:
         run: |
           set -o pipefail
           export LLVM=1 LLVM_IAS=1 ARCH=arm64
+          # Jangan biarkan env LOCALVERSION ikut ter-append oleh scripts/setlocalversion;
+          # localversion hanya boleh berasal dari CONFIG_LOCALVERSION di .config.
+          unset LOCALVERSION
           export KCFLAGS="-Wno-error -Wno-incompatible-function-pointer-types -Wno-int-conversion -Wno-implicit-function-declaration -Wno-unused-but-set-variable -Wno-format -Wno-address-of-packed-member"
           # ccache hanya mempercepat build; jika tidak tersedia, pakai clang langsung
           if command -v ccache >/dev/null 2>&1; then
@@ -1233,7 +1236,7 @@ jobs:
             echo "- I/O scheduler: zen (legacy) + mq-deadline (blk-mq) + varian lain"
             echo "- NetHunter: $NH"
             echo "- Security: $SEC"
-            echo "- Localversion: $LOCALVERSION"
+            echo "- Localversion: $KERNEL_LOCALVERSION"
             echo "- Zip: $ZIP"
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
@@ -1248,7 +1251,7 @@ jobs:
             echo "I/O scheduler: zen + mq-deadline + bfq/kyber/maple/fiops/sio/anxiety"
             echo "NetHunter: $NH"
             echo "Security: $SEC"
-            echo "Localversion: $LOCALVERSION"
+            echo "Localversion: $KERNEL_LOCALVERSION"
             echo "Zip: $ZIP"
           } > kernel-release.txt
 
