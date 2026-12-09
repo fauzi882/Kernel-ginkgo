@@ -1048,6 +1048,15 @@ jobs:
               echo "::warning::tidak ada di ikteach: $d"
             fi
           done
+          # Clang/LTO: 'extern __inline' tanpa definisi eksternal bisa jadi
+          # undefined symbol saat modpost (mis. is_broadcast_mac_addr di
+          # rtl8188fu). Ubah ke static inline.
+          for d in $DIRS; do
+            f="$R/$d/include/ieee80211.h"
+            if [ -f "$f" ]; then
+              sed -i 's/\bextern __inline\b/static inline/g' "$f"
+            fi
+          done
           for f in Kconfig Makefile; do
             grep -vxFf "$R/$f" "$IKR/$f" > "/tmp/added-$f" || true
             : > "/tmp/sel-$f"
