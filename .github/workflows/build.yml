@@ -1,546 +1,1272 @@
-name: Build a70q Kernel (crDroid 15, BakaSU + SUSFS)
+name: Build Ginkgo (Flop + BakaSU + SuSFS + BBRv3 + SchedHorizon)
 
-# Target ROM  : crDroid 15.0 (Android 15) for Samsung Galaxy A70 (a70q)
-# Kernel tree : crdroidandroid/android_kernel_samsung_sm6150, branch 15.0
-#               Linux 4.14.190, defconfig a70q_defconfig
-# Root/hiding : BakaSU + SUSFS v2.4.0 inline hooks
-# Extra       : CPU governor variants + TCP Westwood/BBR + fq/fq_codel
+# Taruh di: .github/workflows/build-ginkgo.yml
+# Jalankan: Actions -> "Build Ginkgo" -> Run workflow
+# Hasil: artifact zip AnyKernel3 + build.log + final.config
 #
-# Packages the built Image.gz-dtb with upstream AnyKernel3 for a70q.
+# Target : Redmi Note 8 (ginkgo) - EvolutionX Android 15 (non-GKI, kernel 4.14)
+# Fitur  :
+#   - BakaSU in-tree + SUSFS v2.4 (tanpa clone/patch manual yang rapuh)
+#   - TCP BBRv3 backport 4.14 (dari kernel davinci 4.14.357)
+#   - CPU governor SchedHorizon + schedutil/interactive/conservative/ondemand dll
+#   - I/O scheduler: zen, maple, fiops, sio, anxiety, bfq, mq-deadline, kyber
+#   - Hardening: SELinux, KPTI, SSBD, stack protector, init_on_alloc, dll
+#   - NetHunter opsional + driver WiFi USB Realtek
+#
+# Catatan:
+#   - Repo Flop branch floppy-unity sudah membawa BakaSU (drivers/sukisu),
+#     KernelSU-Next (drivers/kernelsu), XXKSU (drivers/xxksu), dan SUSFS
+#     kernel-side (fs/susfs.c + include/linux/susfs.h). Workflow ini memakai
+#     sumber in-tree tersebut, jadi tidak ada lagi patch hook manual yang
+#     mudah patah saat upstream berubah.
+#   - BBRv3 dan SchedHorizon diambil dari repo lain dengan commit yang
+#     dipin (reproducible) lalu diadaptasi ke tree Flop 4.14.
 
 on:
   workflow_dispatch:
     inputs:
-      kernel_repo:
-        description: "URL repository kernel"
-        required: false
-        default: "https://github.com/crdroidandroid/android_kernel_samsung_sm6150.git"
-      kernel_branch:
-        description: "Branch kernel"
-        required: false
-        default: "15.0"
-      defconfig:
-        description: "Nama defconfig (tanpa path)"
-        required: false
-        default: "a70q_defconfig"
-      android_major_version:
-        description: "Versi Android (crDroid 15 = v)"
-        required: false
-        default: "v"
-      bakasu_ref:
-        description: "Commit/tag BakaSU"
-        required: false
-        default: "44011d7bfb16c2a1fce585c4614128b8f10e780b"
-      susfs_ref:
-        description: "Commit/tag NonGKI_Kernel_Build_2nd (patch SUSFS 4.14)"
-        required: false
-        default: "e2778a3083ec63658e7cd3927f5362786bb8d339"
-      extra_configs:
-        description: "Config tambahan, pisahkan spasi (tanpa CONFIG_)"
-        required: false
-        default: ""
-      create_release:
-        description: "Buat GitHub Release setelah build?"
+      ksu_variant:
+        description: "Varian SU: bakasu (BakaSU in-tree) / next (KernelSU-Next) / xxksu (XXKSU)"
+        type: choice
+        options:
+          - bakasu
+          - next
+          - xxksu
+        default: bakasu
+      nethunter:
+        description: "Tambah config NetHunter (WiFi USB, BT, CAN, HID gadget, SYSVIPC)"
         type: boolean
-        default: false
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+        default: true
+      wifi_drivers:
+        description: "Driver WiFi USB Realtek: eus (RTL8188EUS built-in) / all (eus built-in + modul lain) / none"
+        type: choice
+        options:
+          - eus
+          - all
+          - none
+        default: eus
+      tuning:
+        description: "Tuning jaringan + governor CPU + I/O scheduler"
+        type: boolean
+        default: true
+      bbr3:
+        description: "TCP BBRv3 (butuh tuning=true)"
+        type: boolean
+        default: true
+      schedhorizon:
+        description: "CPU governor SchedHorizon (butuh tuning=true)"
+        type: boolean
+        default: true
+      security:
+        description: "Hardening keamanan tambahan (SELinux, KPTI, SSBD, dll)"
+        type: boolean
+        default: true
+      flop_branch:
+        description: "Branch repo Flop"
+        type: string
+        default: floppy-unity
 
 jobs:
   build:
     runs-on: ubuntu-22.04
     timeout-minutes: 180
     permissions:
-      contents: write
+      contents: read
     env:
-      ARCH: arm64
-      ANDROID_MAJOR_VERSION: ${{ github.event.inputs.android_major_version || 'v' }}
-      KBUILD_BUILD_USER: a70q
-      KBUILD_BUILD_HOST: github-actions
-      TOOLCHAINS: ${{ github.workspace }}/toolchains
+      VARIANT: ${{ inputs.ksu_variant }}
+      NH: ${{ inputs.nethunter }}
+      WIFI: ${{ inputs.wifi_drivers }}
+      TUNE: ${{ inputs.tuning }}
+      BBR3: ${{ inputs.bbr3 }}
+      SCHEDHORIZON: ${{ inputs.schedhorizon }}
+      SEC: ${{ inputs.security }}
+      FLOP_BRANCH: ${{ inputs.flop_branch }}
+
+      # Commit yang dipin agar build reproducible.
+      # BBRv3: kernel davinci 4.14.357 (backport BBRv3 lengkap).
+      BBR_REPO: "20032773/davinci-sukisu-nova-kernel"
+      BBR_REF: "906096433c722f90f2eaef006cecc39d04dfbf9c"
+      # SchedHorizon: governor dari kernel sdm845 (diadaptasi ke 4.14).
+      SCHED_REPO: "JackA1ltman/kernel_xiaomi_sdm845_binder_cgroup_v2"
+      SCHED_REF: "f969d2384dcc6641218ac4a83b6aaa4df7641274"
+      # I/O scheduler legacy dari kernel surya 4.14.
+      IOSCHED_REPO: "xiaomi-surya-devs/kernel_xiaomi_surya"
+      IOSCHED_REF: "e9581fe386f913f8c46725af25dba22891c25f4e"
 
     steps:
-      - name: Free disk space
+      - name: Install dependensi
+        shell: bash
         run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
-                      /usr/share/swift /opt/hostedtoolcache/CodeQL \
-                      /usr/local/share/boost /usr/lib/jvm 2>/dev/null || true
-          df -h /
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison flex libssl-dev libelf-dev openssl cpio zip unzip lz4 xz-utils zstd \
+            python3 gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
+            ccache git curl wget lsb-release gnupg software-properties-common \
+            patch make device-tree-compiler libncurses-dev rsync
 
-      - name: Install build dependencies
+      - name: Install clang 19
+        shell: bash
         run: |
-          sudo apt-get update -y
-          sudo apt-get install -y --no-install-recommends \
-            bc bison flex libssl-dev libelf-dev zip unzip \
-            python-is-python3
+          wget -q https://apt.llvm.org/llvm.sh
+          chmod +x llvm.sh
+          sudo ./llvm.sh 19
+          sudo apt-get install -y llvm-19 lld-19 clang-19
+          echo "/usr/lib/llvm-19/bin" >> "$GITHUB_PATH"
+          /usr/lib/llvm-19/bin/clang --version | head -1
 
-      - name: Install Clang 10.0.6 + GCC 4.9
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ runner.os }}-${{ env.FLOP_BRANCH }}-${{ env.VARIANT }}-${{ env.BBR3 }}-${{ env.SCHEDHORIZON }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ runner.os }}-${{ env.FLOP_BRANCH }}-${{ env.VARIANT }}-${{ env.BBR3 }}-${{ env.SCHEDHORIZON }}-
+            ccache-${{ runner.os }}-${{ env.FLOP_BRANCH }}-${{ env.VARIANT }}-
+            ccache-${{ runner.os }}-${{ env.FLOP_BRANCH }}-
+            ccache-
+
+      - name: Siapkan ccache
+        shell: bash
         run: |
-          set -euo pipefail
-          mkdir -p "$TOOLCHAINS/clang" "$TOOLCHAINS/gcc"
+          echo "CCACHE_DIR=$HOME/.ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_MAXSIZE=4G" >> "$GITHUB_ENV"
+          echo "CCACHE_COMPRESS=true" >> "$GITHUB_ENV"
+          echo "CCACHE_COMPILERCHECK=content" >> "$GITHUB_ENV"
+          echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          echo "CCACHE_SLOPPINESS=time_macros,include_file_ctime,include_file_mtime" >> "$GITHUB_ENV"
+          ccache -z || true
 
-          curl -fsSL --retry 5 --retry-delay 5 \
-            -o /tmp/clang.tar.gz \
-            "https://codeload.github.com/crdroidandroid/android_prebuilts_clang_host_linux-x86_clang-6364210/tar.gz/refs/heads/10.0"
-          tar -xzf /tmp/clang.tar.gz -C "$TOOLCHAINS/clang" --strip-components=1
-
-          curl -fsSL --retry 5 --retry-delay 5 \
-            -o /tmp/gcc.tar.gz \
-            "https://codeload.github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9/tar.gz/refs/heads/lineage-19.1"
-          tar -xzf /tmp/gcc.tar.gz -C "$TOOLCHAINS/gcc" --strip-components=1
-
-          "$TOOLCHAINS/clang/bin/clang" --version | head -2
-          "$TOOLCHAINS/gcc/bin/aarch64-linux-android-gcc" --version | head -1
-
-      - name: Clone kernel source and BakaSU
-        run: |
-          set -euo pipefail
-          git clone --depth 1 --single-branch -b "${{ inputs.kernel_branch }}" \
-            "${{ inputs.kernel_repo }}" kernel
-          cd kernel
-
-          git clone https://github.com/Baka-SU/BakaSU.git KernelSU
-          git -C KernelSU checkout "${{ inputs.bakasu_ref }}"
-          git -C KernelSU log -1 --format='BakaSU: %h %s'
-
-          ln -sfn "$PWD/KernelSU/kernel" drivers/kernelsu
-          grep -q 'kernelsu/' drivers/Makefile || \
-            printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
-          grep -q 'source "drivers/kernelsu/Kconfig"' drivers/Kconfig || \
-            sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' drivers/Kconfig
-
-      - name: Apply SUSFS 4.14 + a70q/crDroid port
+      - name: Clone repo kernel & ikteach
+        shell: bash
         run: |
           set -euo pipefail
-          cd kernel
+          git clone --depth=1 -b "$FLOP_BRANCH" \
+            https://github.com/FlopKernel-Series/flop_trinket-mi_kernel.git kernel
+          git clone --depth=1 \
+            https://github.com/ikteach/ginkgo_nethunter_kernel.git ik
+          echo "Flop commit: $(git -C kernel rev-parse --short=12 HEAD)"
+          echo "Flop branch: $(git -C kernel rev-parse --abbrev-ref HEAD)"
+          echo "Kernel version: $(make -s -C kernel kernelversion)"
 
-          rm -rf ../susfs-src
-          git init -q ../susfs-src
-          git -C ../susfs-src remote add origin \
-            https://github.com/JackA1ltman/NonGKI_Kernel_Build_2nd.git
-          git -C ../susfs-src fetch -q --depth 1 origin "${{ inputs.susfs_ref }}"
-          git -C ../susfs-src checkout -q FETCH_HEAD
+      - name: Verifikasi BakaSU & SUSFS in-tree
+        shell: bash
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          for f in \
+            drivers/sukisu/kernel/Kbuild \
+            drivers/sukisu/kernel/Kconfig \
+            drivers/su_variants.Kconfig \
+            fs/susfs.c \
+            include/linux/susfs.h \
+            arch/arm64/configs/sukisu.config \
+            arch/arm64/configs/ksu.config \
+            arch/arm64/configs/xxksu.config; do
+            if [ ! -e "$f" ]; then
+              echo "::error::File wajib tidak ditemukan: $f"
+              exit 1
+            fi
+          done
+          SUSFS_VERSION="$(sed -n 's/^#define SUSFS_VERSION "\(.*\)"/\1/p' include/linux/susfs.h | head -1)"
+          [ -n "$SUSFS_VERSION" ] || SUSFS_VERSION="unknown"
+          echo "SUSFS kernel-side: $SUSFS_VERSION"
+          echo "BakaSU source: $(grep -m1 '^REPO_NAME' drivers/sukisu/kernel/Kbuild || true)"
+          {
+            echo "## Diagnostik Flop & SU"
+            echo '```'
+            echo "Flop branch : $FLOP_BRANCH"
+            echo "Flop commit : $(git rev-parse --short=12 HEAD)"
+            echo "Kernel      : $(make -s kernelversion)"
+            echo "SUSFS       : $SUSFS_VERSION"
+            echo
+            echo "Defconfig:"
+            ls arch/arm64/configs/*.config
+            echo
+            echo "Simbol KSU in-tree:"
+            grep -rhE '^config KSU(_NEXT|_SUKI|_XXKSU)?$' drivers/sukisu/kernel/Kconfig drivers/kernelsu/kernel/Kconfig drivers/xxksu/kernel/Kconfig 2>/dev/null | sort -u || true
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
 
-          SUSFS_PATCH="../susfs-src/Patches/Patch/susfs_patch_to_4.14.patch"
-          test -f "$SUSFS_PATCH"
-
-          rc=0
-          patch -p1 --fuzz=3 --no-backup-if-mismatch < "$SUSFS_PATCH" || rc=$?
-          if [ "$rc" -gt 1 ]; then
-            echo "::error::patch SUSFS gagal (rc=$rc)"
-            exit "$rc"
-          fi
-          test -f fs/susfs.c
+      - name: Terapkan TCP BBRv3
+        if: env.TUNE == 'true' && env.BBR3 == 'true'
+        shell: bash
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          echo "Mengambil BBRv3 dari ${BBR_REPO}@${BBR_REF}"
+          curl -fL --retry 3 --retry-delay 2 \
+            -o net/ipv4/tcp_bbr.c \
+            "https://raw.githubusercontent.com/${BBR_REPO}/${BBR_REF}/net/ipv4/tcp_bbr.c"
+          curl -fL --retry 3 --retry-delay 2 \
+            -o net/ipv4/tcp_plb.h \
+            "https://raw.githubusercontent.com/${BBR_REPO}/${BBR_REF}/net/ipv4/tcp_plb.h"
 
           python3 - <<'PY'
-          #!/usr/bin/env python3
-          """Fix the generic SUSFS 4.14 patch for the Samsung a70q 4.14.183 tree."""
-          import sys
+          from pathlib import Path
+          import re
 
-          def read(p):
-              with open(p, encoding="utf-8", errors="surrogateescape") as f:
-                  return f.read()
+          root = Path(".")
 
-          def write(p, s):
-              with open(p, "w", encoding="utf-8", errors="surrogateescape") as f:
-                  f.write(s)
+          # ------------------------------------------------------------------
+          # 1. UAPI: enum phase + struct tcp_bbr_info versi BBRv3
+          # ------------------------------------------------------------------
+          p = root / "include/uapi/linux/inet_diag.h"
+          text = p.read_text()
+          new_struct = '''enum tcp_bbr_phase {
+          	BBR_PHASE_INVALID		= 0,
+          	BBR_PHASE_STARTUP		= 1,
+          	BBR_PHASE_DRAIN			= 2,
+          	BBR_PHASE_PROBE_BW_UP		= 3,
+          	BBR_PHASE_PROBE_BW_DOWN		= 4,
+          	BBR_PHASE_PROBE_BW_CRUISE	= 5,
+          	BBR_PHASE_PROBE_BW_REFILL	= 6,
+          	BBR_PHASE_PROBE_RTT		= 7,
+          };
 
-          def replace(path, old, new, required=False):
-              s = read(path)
-              if old not in s:
-                  if required:
-                      raise SystemExit(f"[fix-susfs] anchor not found in {path}: {old!r}")
-                  return False
-              write(path, s.replace(old, new))
-              return True
+          struct tcp_bbr_info {
+          	/* u64 bw: max-filtered BW (app throughput) estimate in Byte per sec: */
+          	__u32	bbr_bw_lo;		/* lower 32 bits of bw */
+          	__u32	bbr_bw_hi;		/* upper 32 bits of bw */
+          	__u32	bbr_min_rtt;		/* min-filtered RTT in uSec */
+          	__u32	bbr_pacing_gain;	/* pacing gain shifted left 8 bits */
+          	__u32	bbr_cwnd_gain;		/* cwnd gain shifted left 8 bits */
+          	__u32	bbr_bw_hi_lsb;		/* lower 32 bits of bw_hi */
+          	__u32	bbr_bw_hi_msb;		/* upper 32 bits of bw_hi */
+          	__u32	bbr_bw_lo_lsb;		/* lower 32 bits of bw_lo */
+          	__u32	bbr_bw_lo_msb;		/* upper 32 bits of bw_lo */
+          	__u8	bbr_mode;		/* current bbr_mode in state machine */
+          	__u8	bbr_phase;		/* current tcp_bbr_phase */
+          	__u8	bbr_version;		/* BBR version */
+          	__u8	bbr_unused;
+          	__u32	bbr_inflight_lo;	/* lower bound on inflight data */
+          	__u32	bbr_inflight_hi;	/* upper bound on inflight data */
+          	__u32	bbr_extra_acked;	/* max excess data ACKed */
+          };'''
+          text, n = re.subn(r'struct tcp_bbr_info \{.*?\n\};', new_struct, text, count=1, flags=re.S)
+          if n != 1:
+              raise SystemExit("inet_diag.h: struct tcp_bbr_info tidak ditemukan")
+          p.write_text(text)
 
-          # 4.14.183 has no <linux/bits.h>; bitops.h/bitmap.h are included by susfs_def.h.
-          p = "include/linux/susfs_def.h"
-          s = read(p).replace("#include <linux/bits.h>\n", "")
-          write(p, s)
+          # ------------------------------------------------------------------
+          # 1b. Perbesar area private congestion control (BBRv3 butuh > 88 byte)
+          # ------------------------------------------------------------------
+          p = root / "include/net/inet_connection_sock.h"
+          text = p.read_text()
+          if "ICSK_CA_PRIV_SIZE      (216)" not in text:
+              text, n = re.subn(
+                  r'#define\s+ICSK_CA_PRIV_SIZE\s+\(11 \* sizeof\(u64\)\)',
+                  "#define ICSK_CA_PRIV_SIZE      (216)", text, count=1)
+              if n != 1:
+                  raise SystemExit("inet_connection_sock.h: ICSK_CA_PRIV_SIZE tidak ditemukan")
+              p.write_text(text)
+              print("inet_connection_sock.h: ICSK_CA_PRIV_SIZE -> 216")
 
-          # fs/namespace.c: the include hunk does not apply to the Samsung tree.  The
-          # copy_flags hunk can also land in the wrong function because of fuzz, so
-          # remove every copy and re-add it to copy_mnt_ns() explicitly.
-          p = "fs/namespace.c"
-          s = read(p)
-          if "#include <linux/susfs_def.h>" not in s:
-              anchor = '#include "pnode.h"\n'
-              if anchor not in s:
-                  raise SystemExit("[fix-susfs] pnode.h include not found in fs/namespace.c")
-              block = '''#ifdef CONFIG_KSU_SUSFS
-          #include <linux/susfs_def.h>
-          #endif // #ifdef CONFIG_KSU_SUSFS
+          # ------------------------------------------------------------------
+          # 2. include/net/tcp.h: field rate_sample, callback loss, enum event
+          # ------------------------------------------------------------------
+          p = root / "include/net/tcp.h"
+          text = p.read_text()
 
-          #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
-          extern bool susfs_is_current_ksu_domain(void);
-          extern struct static_key_true susfs_is_sdcard_android_data_not_decrypted;
+          text, n = re.subn(
+              r'(\n\s*u32\s+prior_in_flight;[^\n]*\n)',
+              r'\1\tu32  tx_in_flight;\t/* packets in flight at transmit */\n'
+              r'\ts32  lost;\t\t/* packets lost over interval */\n'
+              r'\ts32  delivered_ce;\t/* packets delivered w/ CE mark over interval */\n',
+              text, count=1)
+          if n != 1:
+              raise SystemExit("tcp.h: prior_in_flight tidak ditemukan")
 
-          #define CL_COPY_MNT_NS BIT(25) /* used by copy_mnt_ns() */
-          #endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+          text, n = re.subn(
+              r'(\n\s*bool\s+is_retrans;[^\n]*\n)',
+              r'\1\tbool is_ack_delayed;\t/* is this (likely) a delayed ACK? */\n'
+              r'\tbool is_ece;\t\t/* did this ACK have ECN marked? */\n'
+              r'\tbool is_acking_tlp_retrans_seq;\t/* ACKed a TLP retransmit sequence? */\n',
+              text, count=1)
+          if n != 1:
+              raise SystemExit("tcp.h: is_retrans tidak ditemukan")
 
+          text, n = re.subn(
+              r'(\tCA_EVENT_ECN_IS_CE,[^\n]*\n)(\};)',
+              r'\1\tCA_EVENT_TLP_RECOVERY,\t/* a loss recovery episode just started */\n\2',
+              text, count=1)
+          if n != 1:
+              raise SystemExit("tcp.h: CA_EVENT_ECN_IS_CE tidak ditemukan")
+
+          old = '''	/* returns the multiplier used in tcp_sndbuf_expand (optional) */
+          	u32 (*sndbuf_expand)(struct sock *sk);
           '''
-              s = s.replace(anchor, block + anchor, 1)
-          copy_flags_guard = (
-              "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
-              "\tcopy_flags |= CL_COPY_MNT_NS;\n"
-              "#endif\n"
-          )
-          s = s.replace(copy_flags_guard, "")
-          anchor = (
-              "\tcopy_flags = CL_COPY_UNBINDABLE | CL_EXPIRE;\n"
-              "\tif (user_ns != ns->user_ns)\n"
-              "\t\tcopy_flags |= CL_SHARED_TO_SLAVE | CL_UNPRIVILEGED;\n"
-          )
-          if anchor not in s:
-              raise SystemExit("[fix-susfs] copy_mnt_ns anchor not found")
-          s = s.replace(anchor, anchor + copy_flags_guard, 1)
-          write(p, s)
+          new = old + '''	/* react to a specific lost skb (optional) */
+          	void (*skb_marked_lost)(struct sock *sk, const struct sk_buff *skb);
+          '''
+          if old not in text:
+              raise SystemExit("tcp.h: sndbuf_expand tidak ditemukan")
+          text = text.replace(old, new, 1)
+          p.write_text(text)
 
-          # fs/notify/fdinfo.c: inotify_mark_user_mask() is a newer helper.  On 4.14
-          # the normal fdinfo path uses the same expression, so reuse it.
-          p = "fs/notify/fdinfo.c"
-          s = read(p).replace("inotify_mark_user_mask(mark)", "(mark->mask & IN_ALL_EVENTS)")
-          write(p, s)
+          # ------------------------------------------------------------------
+          # 3. tcp_rate.c: simpan tx_in_flight dalam paket (bukan byte)
+          # ------------------------------------------------------------------
+          p = root / "net/ipv4/tcp_rate.c"
+          text = p.read_text()
+          old = '''		rs->prior_delivered  = scb->tx.delivered;
+          		rs->prior_mstamp     = scb->tx.delivered_mstamp;
+          		rs->is_app_limited   = scb->tx.is_app_limited;
+          		rs->is_retrans	     = scb->sacked & TCPCB_RETRANS;
+          '''
+          if old not in text:
+              raise SystemExit("tcp_rate.c: blok delivered tidak ditemukan")
+          text = text.replace(old, old + '\t\trs->tx_in_flight     = scb->tx.in_flight;\n', 1)
 
-          # security/selinux/avc.c: with fuzz 3 the SUSFS block can land after
-          # "if (rc)" instead of before it, which changes the if/else structure.  If the
-          # hunk was rejected completely, insert the equivalent block explicitly.
-          avc_block = """#ifdef CONFIG_KSU_SUSFS
-          \tif (static_branch_likely(&susfs_is_avc_log_spoofing_enabled)) {
-          \t\tif (unlikely(tsid == susfs_ksu_sid)) {
-          \t\t\tif (rc)
-          \t\t\t\taudit_log_format(ab, " tsid=%d", susfs_priv_app_sid);
-          \t\t\telse {
-          \t\t\t\taudit_log_format(ab, " tcontext=%s", "u:r:priv_app:s0:c512,c768");
-          \t\t\t\tkfree(scontext);
-          \t\t\t}
-          \t\t\tgoto bypass_orig_flow;
-          \t\t}
-          \t}
+          old = '''	TCP_SKB_CB(skb)->tx.is_app_limited	= tp->app_limited ? 1 : 0;
+          }'''
+          new = '''	TCP_SKB_CB(skb)->tx.is_app_limited	= tp->app_limited ? 1 : 0;
+          	TCP_SKB_CB(skb)->tx.in_flight =
+          		tcp_packets_in_flight(tp) + tcp_skb_pcount(skb);
+          }'''
+          if old not in text:
+              raise SystemExit("tcp_rate.c: blok sent tidak ditemukan")
+          text = text.replace(old, new, 1)
+          p.write_text(text)
+
+          # ------------------------------------------------------------------
+          # 4. tcp_input.c: isi rate_sample BBRv3 + callback skb_marked_lost
+          # ------------------------------------------------------------------
+          p = root / "net/ipv4/tcp_input.c"
+          text = p.read_text()
+
+          old = '''	u32 delivered = tp->delivered;
+          	u32 lost = tp->lost;
+          	int acked = 0; /* Number of packets newly acked */'''
+          new = '''	u32 delivered = tp->delivered;
+          	u32 lost = tp->lost;
+          	u32 prior_lost = tp->lost;
+          	u32 prior_delivered_ce = tp->delivered_ce;
+          	int acked = 0; /* Number of packets newly acked */'''
+          if old not in text:
+              raise SystemExit("tcp_input.c: variabel tcp_ack tidak ditemukan")
+          text = text.replace(old, new, 1)
+
+          old = '''	delivered = tcp_newly_delivered(sk, delivered, flag);
+          	lost = tp->lost - lost;			/* freshly marked lost */
+          	tcp_rate_gen(sk, delivered, lost, is_sack_reneg, sack_state.rate);'''
+          new = '''	delivered = tcp_newly_delivered(sk, delivered, flag);
+          	lost = tp->lost - lost;			/* freshly marked lost */
+          	sack_state.rate->lost = tp->lost - prior_lost;
+          	sack_state.rate->delivered_ce = tp->delivered_ce - prior_delivered_ce;
+          	sack_state.rate->is_ece = !!(flag & FLAG_ECE);
+          	sack_state.rate->is_ack_delayed = false;
+          	sack_state.rate->is_acking_tlp_retrans_seq = false;
+          	tcp_rate_gen(sk, delivered, lost, is_sack_reneg, sack_state.rate);'''
+          if old not in text:
+              raise SystemExit("tcp_input.c: pemanggilan tcp_rate_gen tidak ditemukan")
+          text = text.replace(old, new, 1)
+
+          old = '''		tp->lost_out += tcp_skb_pcount(skb);
+          		tcp_sum_lost(tp, skb);
+          		TCP_SKB_CB(skb)->sacked |= TCPCB_LOST;
+          	}
+          }'''
+          new = '''		tp->lost_out += tcp_skb_pcount(skb);
+          		tcp_sum_lost(tp, skb);
+          		TCP_SKB_CB(skb)->sacked |= TCPCB_LOST;
+          		if (inet_csk((struct sock *)tp)->icsk_ca_ops->skb_marked_lost)
+          			inet_csk((struct sock *)tp)->icsk_ca_ops->skb_marked_lost(
+          				(struct sock *)tp, skb);
+          	}
+          }'''
+          if old not in text:
+              raise SystemExit("tcp_input.c: tcp_skb_mark_lost tidak ditemukan")
+          text = text.replace(old, new, 1)
+
+          old = '''	if (!(TCP_SKB_CB(skb)->sacked & (TCPCB_LOST|TCPCB_SACKED_ACKED))) {
+          		tp->lost_out += tcp_skb_pcount(skb);
+          		TCP_SKB_CB(skb)->sacked |= TCPCB_LOST;
+          	}
+          }'''
+          new = '''	if (!(TCP_SKB_CB(skb)->sacked & (TCPCB_LOST|TCPCB_SACKED_ACKED))) {
+          		tp->lost_out += tcp_skb_pcount(skb);
+          		TCP_SKB_CB(skb)->sacked |= TCPCB_LOST;
+          		if (inet_csk((struct sock *)tp)->icsk_ca_ops->skb_marked_lost)
+          			inet_csk((struct sock *)tp)->icsk_ca_ops->skb_marked_lost(
+          				(struct sock *)tp, skb);
+          	}
+          }'''
+          if old not in text:
+              raise SystemExit("tcp_input.c: tcp_skb_mark_lost_uncond_verify tidak ditemukan")
+          text = text.replace(old, new, 1)
+          p.write_text(text)
+
+          # ------------------------------------------------------------------
+          # 5. tcp_bbr.c: adaptasi ke API TCP 4.14 Flop
+          # ------------------------------------------------------------------
+          p = root / "net/ipv4/tcp_bbr.c"
+          text = p.read_text()
+
+          if '#include "tcp_dctcp.h"\n' not in text:
+              raise SystemExit("tcp_bbr.c: include tcp_dctcp.h tidak ditemukan")
+          text = text.replace('#include "tcp_dctcp.h"\n', '', 1)
+
+          marker = '#include "tcp_plb.h"\n'
+          if marker not in text:
+              raise SystemExit("tcp_bbr.c: include tcp_plb.h tidak ditemukan")
+          text = text.replace(marker, marker + '''
+          #ifndef tcp_skb_tx_in_flight_is_suspicious
+          #define tcp_skb_tx_in_flight_is_suspicious(pcount, sacked, in_flight) (false)
           #endif
-          """
-          p = "security/selinux/avc.c"
-          s = read(p)
-          marker = "\trc = security_sid_to_context(tsid, &scontext, &scontext_len);\n"
-          if marker in s:
-              start = s.index(marker) + len(marker)
-              rest = s[start:]
-              if rest.startswith("\n#ifdef CONFIG_KSU_SUSFS"):
-                  pass
-              elif "susfs_is_avc_log_spoofing_enabled" in rest:
-                  end_marker = '\t\taudit_log_format(ab, " tsid=%d", tsid);\n'
-                  end = s.index(end_marker, start)
-                  segment = s[start:end]
-                  bs = segment.index("#ifdef CONFIG_KSU_SUSFS")
-                  be = segment.index("#endif\n", bs) + len("#endif\n")
-                  block = segment[bs:be]
-                  s = s[:start] + "\n" + block + "\n\tif (rc)\n" + s[end:]
-              else:
-                  if rest.startswith("\tif (rc)\n"):
-                      rest = rest[len("\tif (rc)\n"):]
-                  s = s[:start] + "\n" + avc_block + "\n\tif (rc)\n" + rest
-              if "bypass_orig_flow:" not in s:
-                  s = s.replace(
-                      "\tBUG_ON(!tclass || tclass >= ARRAY_SIZE(secclass_map));",
-                      "#ifdef CONFIG_KSU_SUSFS\nbypass_orig_flow:\n#endif\n"
-                      "\tBUG_ON(!tclass || tclass >= ARRAY_SIZE(secclass_map));",
-                      1,
-                  )
-              write(p, s)
+          ''', 1)
 
-          # Fallbacks for the small include/extern hunks in namei.c and proc/base.c.
-          p = "fs/namei.c"
-          s = read(p)
-          if "#include <linux/susfs_def.h>" not in s:
-              anchor = "#include <linux/uaccess.h>\n"
-              if anchor in s:
-                  s = s.replace(
-                      anchor,
-                      anchor + "#ifdef CONFIG_KSU_SUSFS\n#include <linux/susfs_def.h>\n#endif // #ifdef CONFIG_KSU_SUSFS\n",
-                      1,
-                  )
-          if "susfs_is_inode_sus_path" not in s:
-              anchor = '#include "mount.h"\n'
-              if anchor in s:
-                  s = s.replace(
-                      anchor,
-                      anchor
-                      + "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
-                      "extern __attribute__((hot)) bool susfs_is_inode_sus_path(struct inode *inode);\n"
-                      "extern const struct qstr susfs_fake_qstr_name;\n"
-                      "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
-                      "#ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT\n"
-                      "extern struct filename *susfs_open_redirect_spoof_do_sys_openat(struct inode *inode);\n"
-                      "#endif // #ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT\n",
-                      1,
-                  )
-          write(p, s)
+          old = 'dctcp_ece_ack_update(sk, event, &bbr->prior_rcv_nxt, &state);'
+          if old not in text:
+              raise SystemExit("tcp_bbr.c: dctcp_ece_ack_update tidak ditemukan")
+          text = text.replace(old, '(void)state; /* DCTCP helper tidak ada di Flop 4.14 */', 1)
 
-          p = "fs/proc/base.c"
-          s = read(p)
-          if "#include <linux/susfs_def.h>" not in s:
-              anchor = "#include <linux/cpufreq_times.h>\n"
-              if anchor in s:
-                  s = s.replace(
-                      anchor,
-                      anchor
-                      + "#if defined(CONFIG_KSU_SUSFS_SUS_MAP) || defined(CONFIG_KSU_SUSFS_OPEN_REDIRECT)\n"
-                      "#include <linux/susfs_def.h>\n"
-                      "#endif // #if defined(CONFIG_KSU_SUSFS_SUS_MAP) || defined(CONFIG_KSU_SUSFS_OPEN_REDIRECT)\n",
-                      1,
-                  )
-          write(p, s)
+          text, n = re.subn(
+              r'return \(tcp_sk\(sk\)->ecn_flags & TCP_ECN_OK\) &&\s*\n\s*\(tcp_sk\(sk\)->ecn_flags & TCP_ECN_LOW\);',
+              'return !!(tcp_sk(sk)->ecn_flags & TCP_ECN_OK);', text, count=1)
+          if n != 1:
+              raise SystemExit("tcp_bbr.c: TCP_ECN_LOW tidak ditemukan")
 
-          # Build fixes for this 4.14.183 Samsung tree (uncovered by the first CI run).
-          # 1) fs/notify/fdinfo.c: a label directly before a declaration is invalid C.
-          p = "fs/notify/fdinfo.c"
-          s = read(p)
-          s = s.replace(
-              "orig_flow:\n#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n",
-              "orig_flow:\n\t\t;\n#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n",
-              1,
-          )
-          write(p, s)
+          old = 'now_ns = tp->tcp_clock_cache;'
+          if old not in text:
+              raise SystemExit("tcp_bbr.c: tcp_clock_cache tidak ditemukan")
+          text = text.replace(old, 'now_ns = tcp_clock_ns();', 1)
 
-          # 2) cpufreq_interactive.c: 4.14's struct cpufreq_governor has no
-          #    max_transition_latency field.  (interactivex is not enabled because its
-          #    source still uses pre-4.14 cpufreq/global_attr APIs.)
-          p = "drivers/cpufreq/cpufreq_interactive.c"
-          s = read(p)
-          s = "".join(line for line in s.splitlines(True)
-                      if ".max_transition_latency" not in line)
-          write(p, s)
+          old = 'rs.is_app_limited = tp->tlp_orig_data_app_limited;'
+          if old not in text:
+              raise SystemExit("tcp_bbr.c: tlp_orig_data_app_limited tidak ditemukan")
+          text = text.replace(old, 'rs.is_app_limited = tp->app_limited ? 1 : 0;', 1)
 
-          # 3) Several trace headers include themselves as "./name.h" from
-          #    include/trace/define_trace.h; use paths relative to include/trace.
-          trace_headers = {
-              "drivers/clk/qcom/mdss/mdss_pll_trace.h": "../../drivers/clk/qcom/mdss",
-              "drivers/gpu/msm/kgsl_trace.h": "../../drivers/gpu/msm",
-              "drivers/gpu/msm/adreno_trace.h": "../../drivers/gpu/msm",
-          }
-          for path, rel in trace_headers.items():
-              s = read(path).replace(
-                  "#define TRACE_INCLUDE_PATH .\n",
-                  "#define TRACE_INCLUDE_PATH %s\n" % rel,
-                  1,
-              )
-              write(path, s)
+          if 'TCP_SKB_CB(skb)->tx.lost' not in text:
+              raise SystemExit("tcp_bbr.c: tx.lost tidak ditemukan")
+          text = text.replace('TCP_SKB_CB(skb)->tx.lost', '(u32)rs->lost', 1)
 
-          # BakaSU's SELinux hiding needs these file-local symbols to be visible.
-          edits = [
-              ("security/selinux/selinuxfs.c", "static ssize_t (*write_op[])", "ssize_t (*write_op[])"),
-              ("security/selinux/selinuxfs.c", "static const struct file_operations sel_handle_status_ops", "const struct file_operations sel_handle_status_ops"),
-              ("security/selinux/selinuxfs.c", "static DEFINE_MUTEX(sel_mutex);", "DEFINE_MUTEX(sel_mutex);"),
-              ("security/selinux/ss/status.c", "static struct page *selinux_status_page;", "struct page *selinux_status_page;"),
-              ("security/selinux/ss/status.c", "static DEFINE_MUTEX(selinux_status_lock);", "DEFINE_MUTEX(selinux_status_lock);"),
-              ("security/selinux/ss/services.c", "static struct sidtab sidtab;", "struct sidtab sidtab;"),
-              ("security/selinux/ss/services.c", "static u32 latest_granting;", "u32 latest_granting;"),
-              ("security/selinux/ss/services.c", "static DEFINE_RWLOCK(policy_rwlock);", "DEFINE_RWLOCK(policy_rwlock);"),
-              ("security/selinux/ss/services.c", "static void security_dump_masked_av(", "void security_dump_masked_av("),
-              ("security/selinux/ss/services.c", "static void context_struct_compute_av(", "void context_struct_compute_av("),
-              ("security/selinux/hooks.c", "static int inode_doinit_with_dentry(", "int inode_doinit_with_dentry("),
-              ("security/selinux/hooks.c", "static struct security_operations selinux_ops", "struct security_operations selinux_ops"),
-          ]
-          for path, old, new in edits:
-              replace(path, old, new)
+          old = 'rs.lost = tp->lost - scb->tx.lost;'
+          if old not in text:
+              raise SystemExit("tcp_bbr.c: rs.lost / tx.lost tidak ditemukan")
+          text = text.replace(old, 'rs.lost = tcp_skb_pcount(skb);', 1)
 
-          print("[fix-susfs] a70q SUSFS fixes applied")
+          old = '''static void bbr_skb_marked_lost(struct sock *sk,
+          					    const struct sk_buff *skb)
+          {
+          	struct tcp_sock *tp = tcp_sk(sk);
+          	struct bbr *bbr = inet_csk_ca(sk);'''
+          new = '''static void bbr_skb_marked_lost(struct sock *sk,
+          					    const struct sk_buff *skb)
+          {
+          	struct bbr *bbr = inet_csk_ca(sk);'''
+          if old not in text:
+              raise SystemExit("tcp_bbr.c: bbr_skb_marked_lost tidak ditemukan")
+          text = text.replace(old, new, 1)
+
+          if 'TCP_CONG_NON_RESTRICTED | TCP_CONG_WANTS_CE_EVENTS' not in text:
+              raise SystemExit("tcp_bbr.c: flag CE event tidak ditemukan")
+          text = text.replace('TCP_CONG_NON_RESTRICTED | TCP_CONG_WANTS_CE_EVENTS',
+                              'TCP_CONG_NON_RESTRICTED')
+
+          if '#define BBR_VERSION\t\t3' not in text and '#define BBR_VERSION 3' not in text:
+              raise SystemExit("tcp_bbr.c: bukan BBRv3")
+          p.write_text(text)
+          print("BBRv3: patch selesai")
           PY
 
-          # Hunk include fs/namespace.c sudah ditangani fixer; reject lain
-          # berarti patch perlu di-port lagi.
-          rm -f fs/namespace.c.rej
-          mapfile -t rejects < <(find . -name '*.rej' -not -path './.git/*' -not -path './KernelSU/*')
-          if [ "${#rejects[@]}" -gt 0 ]; then
-            printf 'Reject tak tertangani:\n%s\n' "${rejects[@]}"
-            exit 1
-          fi
+          grep -q '#define BBR_VERSION' net/ipv4/tcp_bbr.c
+          echo "BBRv3 siap: $(grep -m1 '#define BBR_VERSION' net/ipv4/tcp_bbr.c)"
 
-          bash "$PWD/../susfs-src/Patches/susfs_inline_hook_patches.sh" | tee /tmp/susfs-hooks.log
-          if grep -q "patch failed" /tmp/susfs-hooks.log; then
-            echo "::error::inline hook SUSFS gagal"
-            exit 1
-          fi
-          for f in fs/exec.c fs/open.c fs/read_write.c fs/stat.c \
-                    kernel/reboot.c kernel/sys.c drivers/input/input.c; do
-            grep -q "ksu_handle" "$f" || { echo "::error::hook KSU hilang di $f"; exit 1; }
-          done
-          grep -q "ksu_handle_vfs_fstat" fs/stat.c
-
-          # Jangan biarkan suffix -dirty mengubah vermagic module vendor.
-          sed -i "s/printf '%s' -dirty/printf '%s' ''/g" scripts/setlocalversion
-
-      - name: Configure kernel
-        env:
-          EXTRA_CONFIGS: ${{ inputs.extra_configs }}
+      - name: Terapkan CPU governor SchedHorizon
+        if: env.TUNE == 'true' && env.SCHEDHORIZON == 'true'
+        shell: bash
+        working-directory: kernel
         run: |
           set -euo pipefail
-          cd kernel
+          echo "Mengambil SchedHorizon dari ${SCHED_REPO}@${SCHED_REF}"
+          curl -fL --retry 3 --retry-delay 2 \
+            -o kernel/sched/cpufreq_schedhorizon.c \
+            "https://raw.githubusercontent.com/${SCHED_REPO}/${SCHED_REF}/kernel/sched/cpufreq_schedhorizon.c"
 
-          export PATH="$TOOLCHAINS/gcc/bin:$TOOLCHAINS/clang/bin:$PATH"
-          export REAL_CC="$TOOLCHAINS/clang/bin/clang"
-          export CC="$REAL_CC"
-          export CROSS_COMPILE="$TOOLCHAINS/gcc/bin/aarch64-linux-android-"
-          export CLANG_TRIPLE=aarch64-linux-gnu-
-          export KCFLAGS="-Wno-error"
+          python3 - <<'PY'
+          from pathlib import Path
 
-          make O=out ARCH=arm64 CC="$REAL_CC" CROSS_COMPILE="$CROSS_COMPILE" \
-            CLANG_TRIPLE="$CLANG_TRIPLE" "${{ inputs.defconfig }}"
+          root = Path(".")
 
-          for opt in \
-            KSU KSU_SUSFS \
-            KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_KSTAT \
-            KSU_SUSFS_SPOOF_UNAME KSU_SUSFS_ENABLE_LOG \
-            KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
-            KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
-            KSU_SUSFS_OPEN_REDIRECT KSU_SUSFS_SUS_MAP \
-            KSU_SUSFS_PRIORITY_UID_FILTER \
-            OVERLAY_FS \
-            CPU_FREQ_GOV_PERFORMANCE CPU_FREQ_GOV_POWERSAVE \
-            CPU_FREQ_GOV_USERSPACE CPU_FREQ_GOV_ONDEMAND \
-            CPU_FREQ_GOV_CONSERVATIVE CPU_FREQ_GOV_INTERACTIVE \
-            CPU_FREQ_GOV_SCHEDUTIL \
-            TCP_CONG_WESTWOOD TCP_CONG_BBR TCP_CONG_CUBIC \
-            NET_SCH_FQ NET_SCH_FQ_CODEL; do
-            scripts/config --file out/.config -e "$opt"
+          # ------------------------------------------------------------------
+          # 1. Default efficient_freq/up_delay untuk trinket (SD665)
+          # ------------------------------------------------------------------
+          src = root / "kernel/sched/cpufreq_schedhorizon.c"
+          text = src.read_text()
+          old = '''static unsigned int default_efficient_freq_little[] = {0};
+          static unsigned int default_up_delay_little[] = {0};
+          static unsigned int default_efficient_freq_big[] = {2169600};
+          static unsigned int default_up_delay_big[] = {90};'''
+          new = '''static unsigned int default_efficient_freq_little[] = {300000, 576000, 768000, 1017600, 1248000, 1516800, 1612800, 1708800, 1804800};
+          static unsigned int default_up_delay_little[] = {0, 0, 50, 50, 100, 100, 100, 100, 100};
+          static unsigned int default_efficient_freq_big[] = {300000, 652800, 806400, 1017600, 1248000, 1516800, 1612800, 1708800, 1804800, 1900800, 2000000};
+          static unsigned int default_up_delay_big[] = {0, 0, 50, 50, 100, 100, 100, 100, 100, 100, 100};'''
+          if old not in text:
+              raise SystemExit("schedhorizon: default arrays tidak ditemukan")
+          text = text.replace(old, new, 1)
+
+          old = 'sched_irq_work_queue(&sg_policy->irq_work);'
+          if old not in text:
+              raise SystemExit("schedhorizon: sched_irq_work_queue tidak ditemukan")
+          text = text.replace(old, 'irq_work_queue(&sg_policy->irq_work);', 1)
+          src.write_text(text)
+
+          # ------------------------------------------------------------------
+          # 2. kernel/sched/Makefile
+          # ------------------------------------------------------------------
+          p = root / "kernel/sched/Makefile"
+          text = p.read_text()
+          line = "obj-$(CONFIG_CPU_FREQ_GOV_SCHEDHORIZON) += cpufreq_schedhorizon.o\n"
+          if line not in text:
+              marker = "obj-$(CONFIG_CPU_FREQ_GOV_SCHEDUTIL) += cpufreq_schedutil.o\n"
+              if marker not in text:
+                  raise SystemExit("sched/Makefile: schedutil tidak ditemukan")
+              text = text.replace(marker, marker + line, 1)
+              p.write_text(text)
+
+          # ------------------------------------------------------------------
+          # 3. drivers/cpufreq/Kconfig
+          # ------------------------------------------------------------------
+          p = root / "drivers/cpufreq/Kconfig"
+          text = p.read_text()
+
+          default_entry = '''
+          config CPU_FREQ_DEFAULT_GOV_SCHEDHORIZON
+          	bool "schedhorizon"
+          	depends on SMP
+          	select CPU_FREQ_GOV_SCHEDHORIZON
+          	select CPU_FREQ_GOV_PERFORMANCE
+          	help
+          	  Use the 'schedhorizon' CPUFreq governor by default. If unsure,
+          	  have a look at the help section of that governor. The fallback
+          	  governor will be 'performance'.
+          '''
+          marker = '''config CPU_FREQ_DEFAULT_GOV_INTERACTIVE
+          	bool "interactive"
+          	select CPU_FREQ_GOV_INTERACTIVE
+          	select CPU_FREQ_GOV_PERFORMANCE
+          	help
+          	  Use the CPUFreq governor 'interactive' as default. This allows
+          	  you to get a full dynamic cpu frequency capable system by simply
+          	  loading your cpufreq low-level hardware driver, using the
+          	  'interactive' governor for latency-sensitive workloads.
+
+          endchoice'''
+          if marker not in text:
+              raise SystemExit("cpufreq/Kconfig: pilihan default tidak ditemukan")
+          if 'config CPU_FREQ_DEFAULT_GOV_SCHEDHORIZON' not in text:
+              text = text.replace(
+                  marker,
+                  marker.replace('\nendchoice', default_entry + '\nendchoice'), 1)
+
+          gov_entry = '''
+          config CPU_FREQ_GOV_SCHEDHORIZON
+          	bool "'schedhorizon' cpufreq policy governor"
+          	depends on CPU_FREQ && SMP
+          	select CPU_FREQ_GOV_ATTR_SET
+          	select IRQ_WORK
+          	help
+          	  This is a modified version of schedutil, introducing two new tunables
+          	  efficient_freq and up_delay. Only raise cpufreq to the non-efficient
+          	  one (higher than efficient frequencies) if the governor keeps
+          	  requiring non-efficient frequencies for more than up_delay time.
+          '''
+          marker2 = 'config CPU_FREQ_GOV_INTERACTIVE\n'
+          if marker2 not in text:
+              raise SystemExit("cpufreq/Kconfig: interactive tidak ditemukan")
+          if 'config CPU_FREQ_GOV_SCHEDHORIZON' not in text:
+              text = text.replace(marker2, gov_entry + '\n' + marker2, 1)
+          p.write_text(text)
+          print("SchedHorizon: patch selesai")
+          PY
+
+          grep -q 'CPU_FREQ_GOV_SCHEDHORIZON' kernel/sched/Makefile
+          grep -q 'config CPU_FREQ_GOV_SCHEDHORIZON' drivers/cpufreq/Kconfig
+          echo "SchedHorizon siap"
+
+      - name: Terapkan varian I/O scheduler
+        if: env.TUNE == 'true'
+        shell: bash
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          echo "Mengambil I/O scheduler dari ${IOSCHED_REPO}@${IOSCHED_REF}"
+          for f in zen-iosched.c maple-iosched.c fiops-iosched.c sio-iosched.c anxiety-iosched.c; do
+            curl -fL --retry 3 --retry-delay 2 \
+              -o "block/$f" \
+              "https://raw.githubusercontent.com/${IOSCHED_REPO}/${IOSCHED_REF}/block/$f"
           done
 
-          # Vendor module crDroid tidak ditandatangani dengan key kernel ini.
-          scripts/config --file out/.config -d MODULE_SIG_FORCE
-          # Pilih default TCP westwood lewat choice Kconfig.
-          scripts/config --file out/.config -d DEFAULT_BIC
-          scripts/config --file out/.config -e DEFAULT_WESTWOOD
-          scripts/config --file out/.config --set-str DEFAULT_TCP_CONG westwood
+          python3 - <<'PY'
+          from pathlib import Path
 
-          if [ -n "$EXTRA_CONFIGS" ]; then
-            for opt in $EXTRA_CONFIGS; do
-              scripts/config --file out/.config -e "$opt"
-            done
-          fi
+          root = Path(".")
 
-          make O=out ARCH=arm64 CC="$REAL_CC" CROSS_COMPILE="$CROSS_COMPILE" \
-            CLANG_TRIPLE="$CLANG_TRIPLE" olddefconfig
+          # ------------------------------------------------------------------
+          # 1. block/Makefile
+          # ------------------------------------------------------------------
+          p = root / "block/Makefile"
+          text = p.read_text()
+          marker = 'obj-$(CONFIG_IOSCHED_CFQ)\t+= cfq-iosched.o\n'
+          if marker not in text:
+              raise SystemExit("block/Makefile: marker CFQ tidak ditemukan")
+          add = (
+              'obj-$(CONFIG_IOSCHED_ZEN)\t\t+= zen-iosched.o\n'
+              'obj-$(CONFIG_IOSCHED_MAPLE)\t+= maple-iosched.o\n'
+              'obj-$(CONFIG_IOSCHED_ANXIETY)\t+= anxiety-iosched.o\n'
+              'obj-$(CONFIG_IOSCHED_FIOPS)\t+= fiops-iosched.o\n'
+              'obj-$(CONFIG_IOSCHED_SIO)\t\t+= sio-iosched.o\n'
+          )
+          if 'zen-iosched.o' not in text:
+              text = text.replace(marker, marker + add, 1)
+              p.write_text(text)
 
-          for sym in KSU KSU_SUSFS OVERLAY_FS \
-                     CPU_FREQ_GOV_INTERACTIVE \
-                     TCP_CONG_WESTWOOD TCP_CONG_BBR NET_SCH_FQ \
-                     DEFAULT_WESTWOOD; do
-            grep -q "^CONFIG_${sym}=y" out/.config || {
-              echo "::error::CONFIG_$sym tidak aktif"
+          # ------------------------------------------------------------------
+          # 2. block/Kconfig.iosched
+          # ------------------------------------------------------------------
+          p = root / "block/Kconfig.iosched"
+          text = p.read_text()
+
+          configs = '''
+          config IOSCHED_MAPLE
+          	tristate "Maple I/O scheduler"
+          	default y
+
+          config IOSCHED_FIOPS
+          	tristate "IOPS based I/O scheduler"
+          	default y
+          	---help---
+          	  This is an IOPS based I/O scheduler. It will try to distribute
+          	  IOPS equally among all processes in the system. It's mainly for
+          	  Flash based storage.
+
+          config IOSCHED_SIO
+          	tristate "Simple I/O scheduler"
+          	default y
+          	---help---
+          	  The Simple I/O scheduler is an extremely simple scheduler,
+          	  based on noop and deadline, that relies on deadlines to
+          	  ensure fairness. The algorithm does not do any sorting but
+          	  basic merging, trying to keep a minimum overhead. It is aimed
+          	  mainly for aleatory access devices (eg: flash devices).
+
+          config IOSCHED_ZEN
+          	tristate "Zen I/O scheduler"
+          	default n
+          	---help---
+          	  FCFS, dispatches are back-inserted, deadlines ensure fairness.
+          	  Should work best with devices where there is no travel delay.
+
+          config IOSCHED_ANXIETY
+          	tristate "Anxiety I/O Scheduler"
+          	default y
+          	---help---
+          	  Anxiety is a low-latency I/O scheduler designed for use in
+          	  embedded devices with flash storage. It attempts to provide
+          	  unfair request bias, batching synchronous requests together
+          	  at the expense of delaying asynchronous requests. By
+          	  definition, synchronous requests are essentially "holding up"
+          	  the current processes until they are dispatched. By biasing
+          	  and batching synchronous requests, process initialization is
+          	  expedited.
+          '''
+          marker = 'config CFQ_GROUP_IOSCHED\n'
+          if marker not in text:
+              raise SystemExit("block/Kconfig.iosched: CFQ_GROUP_IOSCHED tidak ditemukan")
+          if 'config IOSCHED_ZEN' not in text:
+              text = text.replace(marker, configs + '\n' + marker, 1)
+
+          choice_entries = '''
+          	config DEFAULT_ANXIETY
+          		bool "Anxiety" if IOSCHED_ANXIETY=y
+
+          	config DEFAULT_MAPLE
+          		bool "Maple" if IOSCHED_MAPLE=y
+
+          	config DEFAULT_ZEN
+          		bool "ZEN" if IOSCHED_ZEN=y
+
+          	config DEFAULT_FIOPS
+          		bool "FIOPS" if IOSCHED_FIOPS=y
+
+          	config DEFAULT_SIO
+          		bool "SIO" if IOSCHED_SIO=y
+          '''
+          marker = '\nendchoice\n\nconfig DEFAULT_IOSCHED'
+          if marker not in text:
+              raise SystemExit("block/Kconfig.iosched: endchoice default tidak ditemukan")
+          if 'DEFAULT_ZEN' not in text:
+              text = text.replace(marker, choice_entries + marker, 1)
+
+          defaults = '''
+          	default "anxiety" if DEFAULT_ANXIETY
+          	default "zen" if DEFAULT_ZEN
+          	default "maple" if DEFAULT_MAPLE
+          	default "fiops" if DEFAULT_FIOPS
+          	default "sio" if DEFAULT_SIO
+          '''
+          marker = '\tdefault "noop" if DEFAULT_NOOP\n'
+          if marker not in text:
+              raise SystemExit("block/Kconfig.iosched: default noop tidak ditemukan")
+          if 'default "zen" if DEFAULT_ZEN' not in text:
+              text = text.replace(marker, marker + defaults, 1)
+          p.write_text(text)
+          print("I/O scheduler: patch selesai")
+          PY
+
+          grep -q 'CONFIG_IOSCHED_ZEN' block/Kconfig.iosched
+          grep -q 'zen-iosched.o' block/Makefile
+          echo "I/O scheduler siap: zen, maple, fiops, sio, anxiety, bfq, mq-deadline, kyber"
+
+      - name: Fix cpufreq_interactive untuk API 4.14
+        if: env.TUNE == 'true'
+        shell: bash
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path("drivers/cpufreq/cpufreq_interactive.c")
+          if p.exists():
+              text = p.read_text()
+              if ".max_transition_latency" in text:
+                  text = "\n".join(
+                      line for line in text.splitlines()
+                      if ".max_transition_latency" not in line) + "\n"
+                  p.write_text(text)
+                  print("cpufreq_interactive: field max_transition_latency dihapus (API 4.14)")
+          PY
+
+      - name: Susun fragment config (KSU + SUSFS + Android 15 + Security + Tuning + I/O + NetHunter)
+        shell: bash
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          C=arch/arm64/configs
+
+          case "$VARIANT" in
+            bakasu)
+              KSU_FRAG=sukisu.config
+              ;;
+            next)
+              KSU_FRAG=ksu.config
+              ;;
+            xxksu)
+              KSU_FRAG=xxksu.config
+              ;;
+            *)
+              echo "::error::Varian KSU tidak dikenal: $VARIANT"
               exit 1
-            }
-          done
-          grep -q '^CONFIG_DEFAULT_TCP_CONG="westwood"' out/.config || {
-            echo "::error::default TCP congestion bukan westwood"
-            exit 1
-          }
-          ! grep -q '^CONFIG_MODULE_SIG_FORCE=y' out/.config || {
-            echo "::error::MODULE_SIG_FORCE masih aktif"
-            exit 1
-          }
+              ;;
+          esac
 
-          grep -E '^CONFIG_(KSU|KSU_SUSFS|CPU_FREQ_GOV_|TCP_CONG_WESTWOOD|TCP_CONG_BBR|DEFAULT_TCP_CONG|NET_SCH_FQ|OVERLAY_FS)' \
-            out/.config | tee config-summary.txt
+          if [ ! -f "$C/$KSU_FRAG" ]; then
+            echo "::error::Fragment $C/$KSU_FRAG tidak ditemukan"
+            exit 1
+          fi
 
-      - name: Prebuild SELinux generated headers
+          # ----------------------------------------------------------------
+          # SUSFS: semua opsi yang didukung SUSFS v2.4 di tree Flop
+          # ----------------------------------------------------------------
+          cat > "$C/susfs-add.config" <<'EOF'
+          CONFIG_KSU_SUSFS=y
+          CONFIG_KSU_SUSFS_SUS_PATH=y
+          CONFIG_KSU_SUSFS_SUS_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_KSTAT=y
+          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+          CONFIG_KSU_SUSFS_ENABLE_LOG=y
+          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+          CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+          CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+          CONFIG_KSU_SUSFS_SUS_MAP=y
+          CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y
+          EOF
+
+          # ----------------------------------------------------------------
+          # Android 15 / EvolutionX compatibility
+          # ----------------------------------------------------------------
+          cat > "$C/a15.config" <<'EOF'
+          CONFIG_ANDROID=y
+          CONFIG_ANDROID_BINDER_IPC=y
+          CONFIG_ANDROID_BINDERFS=y
+          CONFIG_ANDROID_BINDER_DEVICES="binder,hwbinder,vndbinder"
+          CONFIG_ASHMEM=y
+          CONFIG_ION=y
+          CONFIG_PSI=y
+          CONFIG_MEMCG=y
+          CONFIG_CGROUP_FREEZER=y
+          CONFIG_CGROUP_SCHED=y
+          CONFIG_CGROUP_BPF=y
+          CONFIG_BPF_SYSCALL=y
+          CONFIG_BPF_JIT=y
+          CONFIG_BPF_JIT_ALWAYS_ON=y
+          CONFIG_OVERLAY_FS=y
+          CONFIG_TMPFS_XATTR=y
+          CONFIG_FS_ENCRYPTION=y
+          CONFIG_FS_ENCRYPTION_INLINE_CRYPT=y
+          CONFIG_DM_VERITY=y
+          CONFIG_DM_VERITY_FEC=y
+          CONFIG_EROFS_FS=y
+          CONFIG_F2FS_FS=y
+          CONFIG_EXT4_FS=y
+          CONFIG_SECURITY_SELINUX=y
+          CONFIG_LSM_MMAP_MIN_ADDR=32768
+          CONFIG_KALLSYMS=y
+          CONFIG_KALLSYMS_ALL=y
+          CONFIG_KPROBES=y
+          CONFIG_KPROBE_EVENTS=y
+          CONFIG_MODULES=y
+          CONFIG_MODULE_UNLOAD=y
+          CONFIG_MODULE_FORCE_LOAD=y
+          CONFIG_MODULE_SIG=y
+          CONFIG_MODULE_SIG_ALL=y
+          CONFIG_MODULE_SIG_SHA512=y
+          # CONFIG_MODULE_SIG_FORCE is not set
+          CONFIG_LOCALVERSION_AUTO=n
+          EOF
+
+          # ----------------------------------------------------------------
+          # Hardening keamanan
+          # ----------------------------------------------------------------
+          if [ "$SEC" = "true" ]; then
+            cat > "$C/security.config" <<'EOF'
+          CONFIG_SECURITY=y
+          CONFIG_SECURITY_NETWORK=y
+          CONFIG_SECURITY_PATH=y
+          CONFIG_SECURITYFS=y
+          CONFIG_SECURITY_SELINUX=y
+          CONFIG_SECURITY_SELINUX_AVC_STATS=y
+          CONFIG_SECURITY_SELINUX_CHECKREQPROT_VALUE=0
+          CONFIG_SECURITY_SELINUX_SIDTAB_HASH_BITS=9
+          # CONFIG_SECURITY_SELINUX_BOOTPARAM is not set
+          # CONFIG_SECURITY_SELINUX_DISABLE is not set
+          CONFIG_SECURITY_DMESG_RESTRICT=y
+          CONFIG_SECURITY_YAMA=y
+          CONFIG_SECURITY_SAFESETID=y
+          CONFIG_SECURITY_LOADPIN=y
+          CONFIG_SECURITY_LOCKDOWN_LSM=y
+          CONFIG_HARDENED_USERCOPY=y
+          CONFIG_CC_STACKPROTECTOR=y
+          CONFIG_CC_STACKPROTECTOR_STRONG=y
+          CONFIG_BUG_ON_DATA_CORRUPTION=y
+          CONFIG_SCHED_STACK_END_CHECK=y
+          CONFIG_RANDOMIZE_BASE=y
+          CONFIG_STRICT_KERNEL_RWX=y
+          CONFIG_STRICT_MODULE_RWX=y
+          CONFIG_ARM64_SW_TTBR0_PAN=y
+          CONFIG_UNMAP_KERNEL_AT_EL0=y
+          CONFIG_ARM64_SSBD=y
+          CONFIG_HARDEN_BRANCH_PREDICTOR=y
+          CONFIG_SLAB_FREELIST_RANDOM=y
+          CONFIG_SLAB_FREELIST_HARDENED=y
+          CONFIG_INIT_ON_ALLOC_DEFAULT_ON=y
+          CONFIG_INIT_STACK_ALL_ZERO=y
+          EOF
+          fi
+
+          # ----------------------------------------------------------------
+          # Tuning jaringan + governor + I/O scheduler
+          # ----------------------------------------------------------------
+          if [ "$TUNE" = "true" ]; then
+            cat > "$C/tuning.config" <<'EOF'
+          CONFIG_TCP_CONG_ADVANCED=y
+          CONFIG_TCP_CONG_CUBIC=y
+          CONFIG_NET_SCH_FQ=y
+          CONFIG_NET_SCH_FQ_CODEL=y
+          CONFIG_NET_SCH_CODEL=y
+          CONFIG_NET_SCH_PIE=y
+          CONFIG_NET_SCH_SFQ=y
+          CONFIG_NET_SCH_DEFAULT=y
+          CONFIG_DEFAULT_FQ=y
+          CONFIG_DEFAULT_NET_SCH="fq"
+          EOF
+
+            if [ "$BBR3" = "true" ]; then
+              cat >> "$C/tuning.config" <<'EOF'
+          CONFIG_TCP_CONG_BBR=y
+          CONFIG_DEFAULT_BBR=y
+          CONFIG_DEFAULT_TCP_CONG="bbr"
+          EOF
+            fi
+
+            if [ "$SCHEDHORIZON" = "true" ]; then
+              cat >> "$C/tuning.config" <<'EOF'
+          CONFIG_CPU_FREQ_GOV_SCHEDHORIZON=y
+          CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDHORIZON=y
+          EOF
+            else
+              cat >> "$C/tuning.config" <<'EOF'
+          CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL=y
+          EOF
+            fi
+
+            cat >> "$C/tuning.config" <<'EOF'
+          CONFIG_CPU_FREQ_GOV_SCHEDUTIL=y
+          CONFIG_CPU_FREQ_GOV_INTERACTIVE=y
+          CONFIG_CPU_FREQ_GOV_CONSERVATIVE=y
+          CONFIG_CPU_FREQ_GOV_ONDEMAND=y
+          CONFIG_CPU_FREQ_GOV_PERFORMANCE=y
+          CONFIG_CPU_FREQ_GOV_POWERSAVE=y
+          CONFIG_CPU_FREQ_GOV_USERSPACE=y
+          EOF
+
+            cat > "$C/iosched.config" <<'EOF'
+          CONFIG_IOSCHED_NOOP=y
+          CONFIG_IOSCHED_DEADLINE=y
+          CONFIG_IOSCHED_CFQ=y
+          CONFIG_CFQ_GROUP_IOSCHED=y
+          CONFIG_IOSCHED_ZEN=y
+          CONFIG_IOSCHED_MAPLE=y
+          CONFIG_IOSCHED_FIOPS=y
+          CONFIG_IOSCHED_SIO=y
+          CONFIG_IOSCHED_ANXIETY=y
+          CONFIG_IOSCHED_BFQ=y
+          CONFIG_BFQ_GROUP_IOSCHED=y
+          CONFIG_MQ_IOSCHED_DEADLINE=y
+          CONFIG_MQ_IOSCHED_KYBER=y
+          CONFIG_DEFAULT_ZEN=y
+          CONFIG_DEFAULT_MQ_DEADLINE=y
+          EOF
+          fi
+
+          # ----------------------------------------------------------------
+          # NetHunter + WiFi USB Realtek
+          # ----------------------------------------------------------------
+          if [ "$NH" = "true" ]; then
+            NH_PAT='NETHUNTER_[A-Z_]+|BT_[A-Z0-9_]+|CAN|CAN_[A-Z0-9_]+|NET_EMATCH_CANID|SYSVIPC[A-Z_]*|POSIX_MQUEUE[A-Z_]*|USB_ACM|USB_CONFIGFS_(ACM|ECM_SUBSET|EEM|OBEX|RNDIS|SERIAL)|USB_F_(ACM|EEM|OBEX|RNDIS|SERIAL|SUBSET)|USB_U_SERIAL|USB_NET_RNDIS_WLAN|USB_RTL8150|USB_SERIAL[A-Z0-9_]*|USB_MON|MEDIA_SDR_SUPPORT|MEDIA_USB_SUPPORT|MEDIA_TUNER_MSI001|USB_AIRSPY|USB_HACKRF|USB_MSI2500'
+            WIFI_PAT='WLAN_VENDOR_[A-Z0-9_]+|CFG80211_WEXT|LIB80211|MAC80211[A-Z0-9_]*|ATH_COMMON|ATH9K[A-Z0-9_]*|ATH6KL[A-Z0-9_]*|CARL9170[A-Z0-9_]*|MT7601U|MT76_[A-Z0-9_]+|MT76x0U|MT76x2U|MT76x2_COMMON|RT2X00[A-Z0-9_]*|RT2500USB|RT2800USB[A-Z0-9_]*|RT2800_LIB|RT73USB|RTL8187[A-Z0-9_]*|RTL8192CU|RTL8192C_COMMON|RTL8XXXU[A-Z0-9_]*|RTLWIFI|RTLWIFI_USB|RTL_CARDS|ZD1211RW|USB_ZD1201|LIBERTAS|EEPROM_93CX6|CRC_ITU_T|CRYPTO_CCM'
+            PAT="$NH_PAT"
+            if [ "$WIFI" != "none" ]; then
+              PAT="$PAT|$WIFI_PAT"
+            fi
+
+            if [ -f "../ik/$C/nethunter_defconfig" ]; then
+              grep -E "^CONFIG_(${PAT})=(y|m)$" "../ik/$C/nethunter_defconfig" > "$C/nh-add.config" || true
+
+              case "$WIFI" in
+                eus) DPAT='RTL8188EU' ;;
+                all) DPAT='RTL8188EU|RTL8188FU|88XXAU|RTL8822BU' ;;
+                *)   DPAT='' ;;
+              esac
+              if [ -n "$DPAT" ]; then
+                grep -E "^CONFIG_(${DPAT})=" "../ik/$C/nethunter_defconfig" \
+                  | sed -E '/^CONFIG_RTL8188EU=/ s/=m$/=y/; /^CONFIG_RTL8188EU=/! s/=y$/=m/' \
+                  >> "$C/nh-add.config" || true
+              fi
+              if [ "$WIFI" = "all" ]; then
+                for cfg in CONFIG_RTL8188FU CONFIG_88XXAU CONFIG_RTL8822BU; do
+                  grep -q "^${cfg}=" "$C/nh-add.config" \
+                    || echo "${cfg}=m" >> "$C/nh-add.config"
+                done
+              fi
+              echo "NetHunter config: $(wc -l < "$C/nh-add.config") baris"
+            else
+              echo "::warning::../ik/$C/nethunter_defconfig tidak ditemukan; NetHunter config dilewati"
+              : > "$C/nh-add.config"
+            fi
+          fi
+
+          # ----------------------------------------------------------------
+          # Localversion
+          # ----------------------------------------------------------------
+          LV="-Floppy-${VARIANT}-SUSFS"
+          [ "$BBR3" = "true" ] && LV="${LV}-BBR3"
+          [ "$SCHEDHORIZON" = "true" ] && LV="${LV}-SH"
+          [ "$NH" = "true" ] && LV="${LV}-NH"
+          cat > "$C/localversion.config" <<EOF
+          CONFIG_LOCALVERSION="$LV"
+          CONFIG_LOCALVERSION_AUTO=n
+          EOF
+
+          FRAGS="$KSU_FRAG susfs-add.config a15.config"
+          [ "$SEC" = "true" ] && FRAGS="$FRAGS security.config"
+          [ "$TUNE" = "true" ] && FRAGS="$FRAGS tuning.config iosched.config"
+          [ "$NH" = "true" ] && FRAGS="$FRAGS nh-add.config"
+          FRAGS="$FRAGS localversion.config"
+
+          echo "Fragment dipakai: $FRAGS"
+          echo "FRAGS=$FRAGS" >> "$GITHUB_ENV"
+          echo "LOCALVERSION=$LV" >> "$GITHUB_ENV"
+
+      - name: Port driver Realtek custom dari ikteach
+        if: env.NH == 'true' && env.WIFI != 'none'
+        shell: bash
+        working-directory: kernel
         run: |
           set -euo pipefail
-          cd kernel
+          R=drivers/net/wireless/realtek
+          IKR=../ik/$R
+          case "$WIFI" in
+            eus) DIRS="rtl8188eus" ;;
+            *)   DIRS="rtl8188eus rtl8188fu rtl8812au rtl88x2bu rtl8822bu" ;;
+          esac
+          for d in $DIRS; do
+            if [ -d "$IKR/$d" ]; then
+              rm -rf "$R/$d"
+              cp -a "$IKR/$d" "$R/" && echo "disalin: $d"
+            else
+              echo "::warning::tidak ada di ikteach: $d"
+            fi
+          done
+          for f in Kconfig Makefile; do
+            grep -vxFf "$R/$f" "$IKR/$f" > "/tmp/added-$f" || true
+            : > "/tmp/sel-$f"
+            for d in $DIRS; do
+              grep -F "$d" "/tmp/added-$f" >> "/tmp/sel-$f" || true
+            done
+            printf '\n' >> "$R/$f"
+            awk '!seen[$0]++' "/tmp/sel-$f" >> "$R/$f"
+          done
 
-          export PATH="$TOOLCHAINS/gcc/bin:$TOOLCHAINS/clang/bin:$PATH"
-          export REAL_CC="$TOOLCHAINS/clang/bin/clang"
-          export CROSS_COMPILE="$TOOLCHAINS/gcc/bin/aarch64-linux-android-"
-          export CLANG_TRIPLE=aarch64-linux-gnu-
+      - name: Generate .config
+        shell: bash
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          CC=clang LD=ld.lld make O=out ARCH=arm64 \
+            vendor/trinket-perf_defconfig \
+            vendor/xiaomi-trinket.config \
+            vendor/ginkgo.config \
+            $FRAGS
 
-          # BakaSU menyertakan header SELinux dan generated/compile.h; kedua
-          # header harus sudah dibuat sebelum drivers/kernelsu dikompilasi.
-          make -j"$(nproc)" O=out ARCH=arm64 \
-            CC="$REAL_CC" REAL_CC="$REAL_CC" \
-            CROSS_COMPILE="$CROSS_COMPILE" CLANG_TRIPLE="$CLANG_TRIPLE" \
-            KCFLAGS="-Wno-error" security/selinux/ 2>&1 | tee build.log
-          make -j"$(nproc)" O=out ARCH=arm64 \
-            CC="$REAL_CC" REAL_CC="$REAL_CC" \
-            CROSS_COMPILE="$CROSS_COMPILE" CLANG_TRIPLE="$CLANG_TRIPLE" \
-            KCFLAGS="-Wno-error" init/version.o 2>&1 | tee -a build.log
-          test -f out/security/selinux/flask.h
-          test -f out/include/generated/compile.h
+      - name: Cek config akhir
+        shell: bash
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          cp out/.config ../final.config
+
+          check_y() {
+            if ! grep -q "^$1=y" out/.config; then
+              echo "::error::$1 tidak aktif di .config akhir"
+              exit 1
+            fi
+          }
+          check_str() {
+            if ! grep -q "^$1=\"$2\"" out/.config; then
+              echo "::error::$1 != \"$2\" di .config akhir"
+              exit 1
+            fi
+          }
+
+          check_y CONFIG_KSU
+          check_y CONFIG_KSU_SUSFS
+          case "$VARIANT" in
+            bakasu)
+              check_y CONFIG_KSU_SUKI
+              check_y CONFIG_KSU_MANUAL_HOOK
+              ;;
+            next)
+              check_y CONFIG_KSU_NEXT
+              check_y CONFIG_KSU_MANUAL_HOOK
+              ;;
+            xxksu)
+              check_y CONFIG_KSU_XXKSU
+              ;;
+          esac
+
+          if [ "$TUNE" = "true" ]; then
+            if [ "$BBR3" = "true" ]; then
+              check_y CONFIG_TCP_CONG_BBR
+              check_str CONFIG_DEFAULT_TCP_CONG bbr
+            fi
+            if [ "$SCHEDHORIZON" = "true" ]; then
+              check_y CONFIG_CPU_FREQ_GOV_SCHEDHORIZON
+              check_y CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDHORIZON
+            fi
+            check_y CONFIG_IOSCHED_ZEN
+            check_y CONFIG_DEFAULT_ZEN
+            check_y CONFIG_IOSCHED_BFQ
+            check_y CONFIG_MQ_IOSCHED_DEADLINE
+            check_y CONFIG_DEFAULT_MQ_DEADLINE
+            check_str CONFIG_DEFAULT_IOSCHED zen
+            check_str CONFIG_DEFAULT_MQ_IOSCHED mq-deadline
+          fi
+
+          if [ "$SEC" = "true" ]; then
+            check_y CONFIG_SECURITY_SELINUX
+            check_y CONFIG_SECURITY_DMESG_RESTRICT
+            check_y CONFIG_HARDENED_USERCOPY
+            check_y CONFIG_CC_STACKPROTECTOR_STRONG
+            check_y CONFIG_ARM64_SSBD
+            check_y CONFIG_UNMAP_KERNEL_AT_EL0
+          fi
+
+          check_y CONFIG_ANDROID_BINDERFS
+          check_y CONFIG_ANDROID_BINDER_IPC
+          check_y CONFIG_PSI
+          check_y CONFIG_FS_ENCRYPTION
+          check_y CONFIG_DM_VERITY
+
+          echo "Config OK: KSU/SUSFS/BBRv3/SchedHorizon/IOSched/Security/Android15"
+          {
+            echo "## Config akhir"
+            echo '```'
+            grep -E '^CONFIG_(KSU|KSU_SUKI|KSU_NEXT|KSU_XXKSU|KSU_SUSFS|TCP_CONG_BBR|DEFAULT_TCP_CONG|CPU_FREQ_GOV_SCHEDHORIZON|CPU_FREQ_DEFAULT_GOV_SCHEDHORIZON|DEFAULT_IOSCHED|DEFAULT_MQ_IOSCHED|IOSCHED_ZEN|IOSCHED_BFQ|SECURITY_SELINUX|HARDENED_USERCOPY|CC_STACKPROTECTOR_STRONG|ARM64_SSBD|UNMAP_KERNEL_AT_EL0|LOCALVERSION)=' out/.config | sort
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Fix konflik simbol ath9k_htc vs qcacld
+        if: env.NH == 'true'
+        shell: bash
+        working-directory: kernel
+        run: |
+          D=drivers/net/wireless/ath/ath9k
+          grep -rlE '\bhtc_(start|stop|connect_service)\b' "$D" \
+            | xargs -r sed -i -E 's/\bhtc_(start|stop|connect_service)\b/htc_\1_ath9k/g' || true
 
       - name: Build kernel
+        shell: bash
+        working-directory: kernel
         run: |
-          set -euo pipefail
-          cd kernel
-
-          export PATH="$TOOLCHAINS/gcc/bin:$TOOLCHAINS/clang/bin:$PATH"
-          export REAL_CC="$TOOLCHAINS/clang/bin/clang"
-          export CROSS_COMPILE="$TOOLCHAINS/gcc/bin/aarch64-linux-android-"
-          export CLANG_TRIPLE=aarch64-linux-gnu-
-          export KCFLAGS="-Wno-error"
-
           set -o pipefail
-          # crDroid build_kernel.sh memakai O=out, DTC_EXT, dan overlay DTBO.
-          make -j"$(nproc)" O=out ARCH=arm64 \
-            CC="$REAL_CC" REAL_CC="$REAL_CC" \
-            CROSS_COMPILE="$CROSS_COMPILE" CLANG_TRIPLE="$CLANG_TRIPLE" \
-            CONFIG_BUILD_ARM64_DT_OVERLAY=y DTC_EXT="$PWD/tools/dtc" \
-            KCFLAGS="$KCFLAGS" Image.gz-dtb 2>&1 | tee -a build.log
-          test -f out/arch/arm64/boot/Image.gz-dtb
+          export LLVM=1 LLVM_IAS=1 ARCH=arm64
+          export KCFLAGS="-Wno-error -Wno-incompatible-function-pointer-types -Wno-int-conversion -Wno-implicit-function-declaration -Wno-unused-but-set-variable -Wno-format -Wno-address-of-packed-member"
+          make -j"$(nproc --all)" O=out ARCH=arm64 \
+            CC="ccache clang" \
+            LD=ld.lld \
+            AR=llvm-ar \
+            NM=llvm-nm \
+            OBJCOPY=llvm-objcopy \
+            OBJDUMP=llvm-objdump \
+            STRIP=llvm-strip \
+            READELF=llvm-readelf \
+            OBJSIZE=llvm-size \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            2>&1 | tee ../build.log
 
-      - name: Package with AnyKernel3
+      - name: Buat image DTBO Ginkgo
+        shell: bash
+        working-directory: kernel
         run: |
           set -euo pipefail
-          cd "$GITHUB_WORKSPACE"
+          DTBO="out/arch/arm64/boot/dts/xiaomi/ginkgo-trinket-overlay.dtbo"
+          DTB="out/arch/arm64/boot/dts/xiaomi/qcom-base/trinket.dtb"
+          if [ ! -s "$DTBO" ]; then
+            echo "::error::Overlay DTBO Ginkgo tidak ditemukan: $DTBO"
+            exit 1
+          fi
+          if [ ! -s "$DTB" ]; then
+            echo "::error::DTB Trinket tidak ditemukan: $DTB"
+            exit 1
+          fi
+          mkdir -p out/dtbotmp
+          python3 scripts/dtc/libfdt/mkdtboimg.py create out/dtbotmp/dtbo.img \
+            --custom0=0x00000000 --custom1=0x00000000 --page_size=4096 "$DTBO"
+          test -s out/dtbotmp/dtbo.img
 
-          git clone --depth 1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
-          sed -i \
-            -e 's|^kernel.string=.*|kernel.string=BakaSU + SUSFS (a70q, crDroid 15)|' \
-            -e 's|^device.name1=.*|device.name1=a70q|' \
-            -e 's|^device.name2=.*|device.name2=|' \
-            -e 's|^device.name3=.*|device.name3=|' \
-            -e 's|^device.name4=.*|device.name4=|' \
-            -e 's|^device.name5=.*|device.name5=|' \
-            -e 's|^supported.versions=.*|supported.versions=15|' \
-            -e 's|^BLOCK=.*|BLOCK=/dev/block/bootdevice/by-name/boot;|' \
-            AnyKernel3/anykernel.sh
+      - name: Statistik ccache
+        if: always()
+        shell: bash
+        run: ccache -s || true
 
-          cp kernel/out/arch/arm64/boot/Image.gz-dtb AnyKernel3/Image.gz-dtb
-          ZIP="a70q-crDroid15-BakaSU-SUSFS-$(date -u +%Y%m%d)-${GITHUB_RUN_NUMBER}.zip"
-          (cd AnyKernel3 && zip -r9 "../kernel/$ZIP" . -x "*.zip" -x ".git/*")
-          echo "ZIP_NAME=$ZIP" >> "$GITHUB_ENV"
-          echo "TAG_NAME=${ZIP%.zip}" >> "$GITHUB_ENV"
-          ls -lh "kernel/$ZIP"
-          unzip -l "kernel/$ZIP" | head -25
+      - name: Kumpulkan modul WiFi (.ko)
+        if: env.NH == 'true' && env.WIFI == 'all'
+        shell: bash
+        run: |
+          mkdir -p wifi-modules
+          find kernel/out/drivers/net/wireless/realtek -name '*.ko' \
+            -exec cp -v {} wifi-modules/ \; || true
+          cat > wifi-modules/README.txt <<'EOF'
+          Modul WiFi USB Realtek hasil build.
 
-      - name: Upload flashable zip
-        if: success()
+          Modul ini ditandatangani dengan key kernel build ini (CONFIG_MODULE_SIG_ALL=y).
+          Pasang manual ke /vendor/lib/modules atau /lib/modules sesuai ROM,
+          lalu jalankan depmod dan modprobe dari modul yang dibutuhkan.
+
+          Contoh:
+            adb root
+            adb remount
+            adb push *.ko /vendor/lib/modules/
+            adb shell depmod -a
+            adb shell modprobe 8188eu
+          EOF
+
+      - name: Bungkus AnyKernel3
+        shell: bash
+        run: |
+          set -euo pipefail
+          B=kernel/out/arch/arm64/boot
+          DTBO=kernel/out/dtbotmp/dtbo.img
+          DTB=kernel/out/arch/arm64/boot/dts/xiaomi/qcom-base/trinket.dtb
+
+          for image in "$B/Image.gz-dtb" "$DTBO" "$DTB"; do
+            if [ ! -s "$image" ]; then
+              echo "::error::Image kernel/DTBO/DTB tidak lengkap: $image"
+              exit 1
+            fi
+          done
+
+          git clone --depth=1 -b floppy-reborn https://github.com/Flopster101/AnyKernel3 ak3
+          rm -rf ak3/.git ak3/.github ak3/README.md
+
+          cp "$B/Image.gz-dtb" ak3/
+          cp "$DTBO" ak3/dtbo.img
+          cp "$DTB" ak3/dtb
+
+          FEATURES=""
+          [ "$BBR3" = "true" ] && FEATURES="${FEATURES}-BBRv3"
+          [ "$SCHEDHORIZON" = "true" ] && FEATURES="${FEATURES}-SchedHorizon"
+          ZIP="Ginkgo-Floppy-${VARIANT}-SUSFS${FEATURES}-$(date +%Y%m%d-%H%M).zip"
+
+          (cd ak3 && zip -r9 "../$ZIP" . -x '.git*' '*placeholder')
+          echo "ZIP=$ZIP" >> "$GITHUB_ENV"
+
+          {
+            echo "## Build selesai"
+            echo "- Device: Redmi Note 8 (ginkgo)"
+            echo "- ROM target: EvolutionX Android 15 (non-GKI 4.14)"
+            echo "- Varian SU: $VARIANT"
+            echo "- SUSFS: in-tree v2.4"
+            echo "- BBRv3: $BBR3"
+            echo "- SchedHorizon: $SCHEDHORIZON"
+            echo "- I/O scheduler: zen (legacy) + mq-deadline (blk-mq) + varian lain"
+            echo "- NetHunter: $NH"
+            echo "- Security: $SEC"
+            echo "- Localversion: $LOCALVERSION"
+            echo "- Zip: $ZIP"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+          {
+            echo "Variant: $VARIANT"
+            echo "Flop branch: $FLOP_BRANCH"
+            echo "Flop commit: $(git -C kernel rev-parse HEAD)"
+            echo "Kernel: $(cat kernel/out/include/config/kernel.release 2>/dev/null || true)"
+            echo "SUSFS: in-tree v2.4"
+            echo "BBRv3: $BBR3"
+            echo "SchedHorizon: $SCHEDHORIZON"
+            echo "I/O scheduler: zen + mq-deadline + bfq/kyber/maple/fiops/sio/anxiety"
+            echo "NetHunter: $NH"
+            echo "Security: $SEC"
+            echo "Localversion: $LOCALVERSION"
+            echo "Zip: $ZIP"
+          } > kernel-release.txt
+
+      - name: Upload zip kernel
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.ZIP_NAME }}
-          path: |
-            kernel/${{ env.ZIP_NAME }}
-            kernel/build.log
-            kernel/out/.config
-            kernel/config-summary.txt
+          name: kernel-zip
+          path: ${{ env.ZIP }}
           if-no-files-found: error
 
-      - name: Upload logs on failure
-        if: failure()
+      - name: Upload modul WiFi
+        if: env.NH == 'true' && env.WIFI == 'all'
         uses: actions/upload-artifact@v4
         with:
-          name: build-logs-${{ github.run_number }}
-          path: |
-            kernel/build.log
-            kernel/out/.config
-            /tmp/susfs-hooks.log
+          name: wifi-modules
+          path: wifi-modules
           if-no-files-found: warn
 
-      - name: Create GitHub Release
-        if: success() && inputs.create_release
-        uses: softprops/action-gh-release@v2
+      - name: Upload log dan config
+        if: always()
+        uses: actions/upload-artifact@v4
         with:
-          tag_name: ${{ env.TAG_NAME }}
-          name: ${{ env.TAG_NAME }}
-          files: kernel/${{ env.ZIP_NAME }}
-          generate_release_notes: true
+          name: log-config
+          path: |
+            build.log
+            final.config
+            kernel-release.txt
+          if-no-files-found: ignore
