@@ -714,7 +714,7 @@ jobs:
           print("I/O scheduler: patch selesai")
           PY
 
-          grep -q 'CONFIG_IOSCHED_ZEN' block/Kconfig.iosched
+          grep -q '^config IOSCHED_ZEN' block/Kconfig.iosched
           grep -q 'zen-iosched.o' block/Makefile
           echo "I/O scheduler siap: zen, maple, fiops, sio, anxiety, bfq, mq-deadline, kyber"
 
@@ -1123,8 +1123,15 @@ jobs:
           set -o pipefail
           export LLVM=1 LLVM_IAS=1 ARCH=arm64
           export KCFLAGS="-Wno-error -Wno-incompatible-function-pointer-types -Wno-int-conversion -Wno-implicit-function-declaration -Wno-unused-but-set-variable -Wno-format -Wno-address-of-packed-member"
+          # ccache hanya mempercepat build; jika tidak tersedia, pakai clang langsung
+          if command -v ccache >/dev/null 2>&1; then
+            KCC="ccache clang"
+          else
+            echo "::warning::ccache tidak tersedia, memakai clang langsung"
+            KCC="clang"
+          fi
           make -j"$(nproc --all)" O=out ARCH=arm64 \
-            CC="ccache clang" \
+            CC="$KCC" \
             LD=ld.lld \
             AR=llvm-ar \
             NM=llvm-nm \
