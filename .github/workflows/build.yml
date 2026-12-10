@@ -21,6 +21,9 @@ name: Build Ginkgo (Flop + BakaSU + SuSFS + BBRv3 + SchedHorizon)
 #     mudah patah saat upstream berubah.
 #   - BBRv3 dan SchedHorizon diambil dari repo lain dengan commit yang
 #     dipin (reproducible) lalu diadaptasi ke tree Flop 4.14.
+#   - BBRv3 tetap di-compile, tapi default TCP = cubic dan qdisc = fq_codel
+#     agar koneksi internet WiFi/seluler stabil. Set bbr3_default=true untuk
+#     memakai BBRv3 sebagai default.
 #   - SchedHorizon tetap di-compile; default governor schedutil agar boot
 #     pertama aman. Set schedhorizon_default=true kalau ingin langsung default.
 #   - JANGAN flash Dm-Verity/disable-verity setelah zip kernel ini. AnyKernel3
@@ -58,9 +61,13 @@ on:
         type: boolean
         default: true
       bbr3:
-        description: "TCP BBRv3 (butuh tuning=true)"
+        description: "Compile TCP BBRv3 (butuh tuning=true)"
         type: boolean
         default: true
+      bbr3_default:
+        description: "Jadikan BBRv3 TCP default (false = cubic, lebih aman untuk koneksi internet)"
+        type: boolean
+        default: false
       schedhorizon:
         description: "Compile CPU governor SchedHorizon (butuh tuning=true)"
         type: boolean
@@ -94,6 +101,7 @@ jobs:
       WIFI: ${{ inputs.wifi_drivers }}
       TUNE: ${{ inputs.tuning }}
       BBR3: ${{ inputs.bbr3 }}
+      BBR3_DEFAULT: ${{ inputs.bbr3_default }}
       SCHEDHORIZON: ${{ inputs.schedhorizon }}
       SCHEDHORIZON_DEFAULT: ${{ inputs.schedhorizon_default }}
       SEC: ${{ inputs.security }}
@@ -913,15 +921,24 @@ jobs:
           CONFIG_NET_SCH_PIE=y
           CONFIG_NET_SCH_SFQ=y
           CONFIG_NET_SCH_DEFAULT=y
-          CONFIG_DEFAULT_FQ=y
-          CONFIG_DEFAULT_NET_SCH="fq"
+          CONFIG_DEFAULT_FQ_CODEL=y
+          CONFIG_DEFAULT_NET_SCH="fq_codel"
           EOF
 
             if [ "$BBR3" = "true" ]; then
               cat >> "$C/tuning.config" <<'EOF'
           CONFIG_TCP_CONG_BBR=y
+          EOF
+            fi
+
+            if [ "$BBR3" = "true" ] && [ "$BBR3_DEFAULT" = "true" ]; then
+              cat >> "$C/tuning.config" <<'EOF'
           CONFIG_DEFAULT_BBR=y
           CONFIG_DEFAULT_TCP_CONG="bbr"
+          EOF
+            else
+              cat >> "$C/tuning.config" <<'EOF'
+          CONFIG_DEFAULT_TCP_CONG="cubic"
           EOF
             fi
 
@@ -1119,8 +1136,14 @@ jobs:
           if [ "$TUNE" = "true" ]; then
             if [ "$BBR3" = "true" ]; then
               check_y CONFIG_TCP_CONG_BBR
-              check_str CONFIG_DEFAULT_TCP_CONG bbr
+              if [ "$BBR3_DEFAULT" = "true" ]; then
+                check_str CONFIG_DEFAULT_TCP_CONG bbr
+              else
+                check_str CONFIG_DEFAULT_TCP_CONG cubic
+              fi
             fi
+            check_y CONFIG_NET_SCH_FQ_CODEL
+            check_str CONFIG_DEFAULT_NET_SCH fq_codel
             if [ "$SCHEDHORIZON" = "true" ]; then
               check_y CONFIG_CPU_FREQ_GOV_SCHEDHORIZON
               if [ "$SCHEDHORIZON_DEFAULT" = "true" ]; then
@@ -1326,7 +1349,8 @@ jobs:
             echo "- ROM target: EvolutionX Android 15 (non-GKI 4.14)"
             echo "- Varian SU: $VARIANT"
             echo "- SUSFS: $([ "$VARIANT" != "none" ] && echo 'in-tree v2.4' || echo 'nonaktif')"
-            echo "- BBRv3: $BBR3"
+            echo "- BBRv3 compiled: $BBR3"
+            echo "- BBRv3 default: $BBR3_DEFAULT"
             echo "- SchedHorizon compiled: $SCHEDHORIZON"
             echo "- SchedHorizon default: $SCHEDHORIZON_DEFAULT"
             echo "- I/O scheduler: zen (legacy) + mq-deadline (blk-mq) + varian lain"
@@ -1346,7 +1370,8 @@ jobs:
             echo "Flop commit: $(git -C kernel rev-parse HEAD)"
             echo "Kernel: $(cat kernel/out/include/config/kernel.release 2>/dev/null || true)"
             echo "SUSFS: $([ "$VARIANT" != "none" ] && echo 'in-tree v2.4' || echo 'nonaktif')"
-            echo "BBRv3: $BBR3"
+            echo "BBRv3 compiled: $BBR3"
+            echo "BBRv3 default: $BBR3_DEFAULT"
             echo "SchedHorizon compiled: $SCHEDHORIZON"
             echo "SchedHorizon default: $SCHEDHORIZON_DEFAULT"
             echo "I/O scheduler: zen + mq-deadline + bfq/kyber/maple/fiops/sio/anxiety"
